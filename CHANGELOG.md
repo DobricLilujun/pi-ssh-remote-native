@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.1
+
+- Fix browser drag-and-drop upload in remote Pi Web sessions: drag listeners now
+  stay bound on the document without tearing down the DOM mid-drag, `DataTransfer`
+  items are captured synchronously at drop time, and `props()` stays compact per
+  active tab so chunk acknowledgements never hit Pi Web's 64 KiB cap.
+- Support dropping files or folders directly onto a specific remote folder row
+  (highlighted on hover) to upload straight into that subfolder.
+- Two-stage upload progress bar: Hop 1 (Browser → Pi Web server, percentage +
+  bytes) and Hop 2 (Pi Web server → SSH host, animated transfer indicator).
+- Cleaner native Pi Web UI: crisp inline SVG icons, UI font for labels/names,
+  monospace for paths/sizes/code, inline new-folder input (replacing
+  `window.prompt` blocked in sandboxed frames), hover-only row actions.
+
 ## 0.2.0
 
 - `/ssh-workspace` and `/ssh-terminal` — long-lived Pi Web right-panel tab

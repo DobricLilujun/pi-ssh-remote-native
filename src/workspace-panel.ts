@@ -41,6 +41,7 @@ export type WorkspaceTab = "files" | "terminal";
 export interface UploadAck {
   id: string;
   nextIndex?: number;
+  phase?: "receiving" | "pushing" | "done";
   done?: boolean;
   outcome?: "ok" | "exists" | "skipped" | "error";
   remotePath?: string;
@@ -132,6 +133,7 @@ export class WorkspacePanelController {
     private readonly getCtx: () => ExtensionContext,
     private readonly redraw: () => void,
     initialTab: WorkspaceTab = "files",
+    private readonly pushImpl: typeof pushLocalFile = pushLocalFile,
   ) {
     this.tab = initialTab;
     this.terminal = new RemoteTerminalSession(() => {
@@ -141,6 +143,9 @@ export class WorkspacePanelController {
   }
 
   state(): WorkspacePanelState {
+    // Keep `props()` well under Pi Web's 64 KiB JSON limit by sending only the
+    // active tab's heavy payload (entries/preview vs. terminal buffer).
+    const termSnap = this.terminal.snapshot();
     return {
       tab: this.tab,
       connected: this.workspace !== null,
@@ -149,14 +154,14 @@ export class WorkspacePanelController {
       sessionCwd: this.workspace?.sessionCwd,
       refusal: this.refusal,
       currentDir: this.currentDir,
-      entries: this.entries,
+      entries: this.tab === "files" ? this.entries : [],
       totalEntries: this.totalEntries,
       loading: this.loading,
       notice: this.notice,
-      preview: this.preview,
+      preview: this.tab === "files" ? this.preview : undefined,
       uploadAck: this.uploadAck,
-      recentUploads: this.recentUploads,
-      terminal: this.terminal.snapshot(),
+      recentUploads: this.recentUploads.slice(0, 6),
+      terminal: this.tab === "terminal" ? termSnap : { ...termSnap, output: "" },
     };
   }
 
@@ -462,7 +467,7 @@ export class WorkspacePanelController {
       tempFile,
       fd,
     };
-    this.uploadAck = { id: message.id, nextIndex: 0 };
+    this.uploadAck = { id: message.id, nextIndex: 0, phase: "receiving" };
     this.redraw();
   }
 
@@ -490,7 +495,7 @@ export class WorkspacePanelController {
     }
     fs.writeSync(active.fd, bytes);
     active.expectedIndex += 1;
-    this.uploadAck = { id: message.id, nextIndex: active.expectedIndex };
+    this.uploadAck = { id: message.id, nextIndex: active.expectedIndex, phase: "receiving" };
     this.redraw();
   }
 
@@ -503,9 +508,11 @@ export class WorkspacePanelController {
     } catch {
       // ignore
     }
+    this.uploadAck = { id, phase: "pushing" };
+    this.redraw();
     let result: { outcome: "ok" | "exists" | "skipped" | "error"; error?: string };
     try {
-      result = await pushLocalFile(this.workspace.target, active.remotePath, active.tempFile, active.strategy, {
+      result = await this.pushImpl(this.workspace.target, active.remotePath, active.tempFile, active.strategy, {
         maxBytes: active.maxBytes,
       });
     } finally {
@@ -520,10 +527,11 @@ export class WorkspacePanelController {
     this.recentUploads = [
       { path: active.relativePath, remotePath: active.remotePath, outcome: result.outcome, error: result.error },
       ...this.recentUploads,
-    ].slice(0, 12);
+    ].slice(0, 6);
 
     this.uploadAck = {
       id,
+      phase: "done",
       done: true,
       outcome: result.outcome,
       remotePath: active.remotePath,

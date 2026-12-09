@@ -211,3 +211,90 @@ test("WorkspacePanelController tracks /remote cd, chunked upload refusals, tell-
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test("two-hop browser -> server -> SSH chunked upload reassembles bytes and cleans temp file", async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ssh-relay-test-"));
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = base;
+  fs.writeFileSync(
+    path.join(base, "ssh-remote-config.json"),
+    JSON.stringify({ endpoints: { "user@box:22": { sshCommand: "ssh user@box" } } }),
+  );
+
+  const pushed = [];
+  const fakePush = async (target, remotePath, localTempFile, strategy) => {
+    const bytes = fs.readFileSync(localTempFile);
+    pushed.push({ endpoint: target.endpoint, remotePath, strategy, bytes, tempFile: localTempFile });
+    return { outcome: "ok" };
+  };
+
+  const entries = [
+    {
+      type: "custom",
+      customType: "pi-ssh-remote-state",
+      id: "e1",
+      parentId: null,
+      timestamp: "2026-12-06T00:00:00.000Z",
+      data: { version: 1, connected: true, command: "ssh user@box", cwd: "/srv/repo", routeRemoteTools: true },
+    },
+  ];
+  const controller = new WorkspacePanelController(
+    { sendMessage: () => {} },
+    () => ({ cwd: base, sessionManager: { getBranch: () => entries } }),
+    () => {},
+    "files",
+    fakePush,
+  );
+
+  try {
+    const payload = Buffer.from("chunk-one|chunk-two|\x00\xffbinary");
+    const part1 = payload.subarray(0, 10);
+    const part2 = payload.subarray(10);
+
+    controller.handleMessage({
+      type: "upload-start",
+      id: "u-relay",
+      relativePath: "sub/data.bin",
+      size: payload.length,
+      strategy: "overwrite",
+    });
+    assert.equal(controller.state().uploadAck?.nextIndex, 0);
+    assert.equal(controller.state().uploadAck?.phase, "receiving");
+
+    controller.handleMessage({
+      type: "upload-chunk",
+      id: "u-relay",
+      index: 0,
+      data: part1.toString("base64"),
+    });
+    assert.equal(controller.state().uploadAck?.nextIndex, 1);
+
+    controller.handleMessage({
+      type: "upload-chunk",
+      id: "u-relay",
+      index: 1,
+      data: part2.toString("base64"),
+    });
+    assert.equal(controller.state().uploadAck?.nextIndex, 2);
+
+    controller.handleMessage({ type: "upload-end", id: "u-relay" });
+    // Wait for async finishUpload to settle.
+    for (let i = 0; i < 40 && !controller.state().uploadAck?.done; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    assert.equal(pushed.length, 1);
+    assert.equal(pushed[0].remotePath, "/srv/repo/sub/data.bin");
+    assert.equal(pushed[0].strategy, "overwrite");
+    assert.deepEqual(pushed[0].bytes, payload);
+    assert.equal(fs.existsSync(pushed[0].tempFile), false, "temp relay file cleaned up");
+    assert.equal(controller.state().uploadAck?.done, true);
+    assert.equal(controller.state().uploadAck?.outcome, "ok");
+    assert.equal(controller.state().uploadAck?.remotePath, "/srv/repo/sub/data.bin");
+  } finally {
+    controller.dispose();
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

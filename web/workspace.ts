@@ -14,6 +14,7 @@ type RemoteDirEntry = {
 type UploadAck = {
   id: string;
   nextIndex?: number;
+  phase?: "receiving" | "pushing" | "done";
   done?: boolean;
   outcome?: "ok" | "exists" | "skipped" | "error";
   remotePath?: string;
@@ -73,66 +74,91 @@ type QueuedFile = {
   relativePath: string;
 };
 
-/** 24 KiB binary -> ~32 KiB base64 JSON, safely under Pi Web's 64 KiB message limit. */
+/** 24 KiB raw binary -> ~32 KiB base64 JSON, well under Pi Web's 64 KiB message limit. */
 const CHUNK_BYTES = 24 * 1024;
+const SVG_NS = "http://www.w3.org/2000/svg";
 
 const CSS = `
-:root { --card-mono: ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", var(--font-mono); }
-html, body, #card { height: 100%; margin: 0; padding: 0; }
-.ws { display: flex; flex-direction: column; height: 100%; box-sizing: border-box; background: var(--bg); color: var(--text); font-size: 13px; overflow: hidden; }
-.ws-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--bg-panel); flex: none; flex-wrap: wrap; }
-.ws-id { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
-.ws-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--text-dim); }
+:root {
+  --card-ui: var(--font-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+  --card-mono: ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", var(--font-mono);
+}
+html, body, #card { height: 100%; margin: 0; padding: 0 !important; overflow: hidden; }
+.ws { position: relative; display: flex; flex-direction: column; height: 100%; box-sizing: border-box; background: var(--bg); color: var(--text); font-family: var(--card-ui); font-size: 13px; -webkit-font-smoothing: antialiased; }
+.ws-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--bg-panel); flex: none; }
+.ws-id { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
+.ws-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--text-dim); }
 .ws-dot.on { background: var(--success, var(--accent)); }
-.ws-endpoint { font-family: var(--card-mono); font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ws-tabs { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; flex: none; }
-.ws-tab { font: inherit; font-size: 12px; padding: 3px 10px; border: 0; background: none; color: var(--text-muted); cursor: pointer; }
-.ws-tab:hover { background: var(--bg-hover); color: var(--text); }
-.ws-tab.active { background: var(--bg-selected); color: var(--text); font-weight: 600; }
-.ws-btn { font: inherit; font-size: 12px; padding: 3px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg-panel); color: var(--text); cursor: pointer; white-space: nowrap; }
+.ws-host { font-size: 12px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ws-head-right { display: flex; align-items: center; gap: 6px; flex: none; }
+.ws-seg { display: inline-flex; padding: 2px; border-radius: 7px; background: var(--bg); border: 1px solid var(--border); gap: 2px; }
+.ws-seg-btn { font: inherit; font-size: 12px; padding: 2px 10px; border: 0; border-radius: 5px; background: transparent; color: var(--text-muted); cursor: pointer; transition: background 120ms ease, color 120ms ease; }
+.ws-seg-btn:hover { color: var(--text); }
+.ws-seg-btn.active { background: var(--bg-selected); color: var(--text); font-weight: 600; }
+.ws-icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; border-radius: 6px; border: 1px solid transparent; background: transparent; color: var(--text-muted); cursor: pointer; transition: background 120ms ease, color 120ms ease, border-color 120ms ease; flex: none; }
+.ws-icon-btn:hover { background: var(--bg-hover); color: var(--text); border-color: var(--border); }
+.ws-btn { display: inline-flex; align-items: center; gap: 5px; font: inherit; font-size: 12px; font-weight: 500; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg-panel); color: var(--text); cursor: pointer; white-space: nowrap; transition: background 120ms ease, border-color 120ms ease; }
 .ws-btn:hover { background: var(--bg-hover); }
 .ws-btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-.ws-btn.small { font-size: 11px; padding: 2px 6px; }
-.ws-select { font: inherit; font-size: 12px; padding: 3px 6px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg-panel); color: var(--text); }
-.ws-notice { padding: 6px 12px; font-size: 12px; border-bottom: 1px solid var(--border); flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.ws-notice.info { color: var(--text-muted); background: var(--bg-panel); }
-.ws-notice.success { color: var(--success, var(--accent)); background: var(--bg-panel); }
-.ws-notice.warning { color: var(--warning, var(--text)); background: var(--bg-panel); }
-.ws-notice.error { color: var(--danger, var(--text)); background: var(--bg-panel); }
-.ws-empty { padding: 24px 16px; color: var(--text-muted); display: flex; flex-direction: column; gap: 10px; align-items: flex-start; }
-.ws-body { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-.ws-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 12px; border-bottom: 1px solid var(--border); flex: none; flex-wrap: wrap; }
-.ws-crumbs { display: flex; align-items: center; gap: 2px; min-width: 0; flex: 1; overflow-x: auto; font-family: var(--card-mono); font-size: 12px; }
+.ws-btn.primary:hover { filter: brightness(1.06); }
+.ws-btn.ghost { border-color: transparent; background: transparent; color: var(--text-muted); padding: 3px 6px; font-size: 11px; }
+.ws-btn.ghost:hover { background: var(--bg-hover); color: var(--text); }
+.ws-select { font: inherit; font-size: 11px; padding: 3px 6px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text-muted); cursor: pointer; }
+.ws-select:hover { color: var(--text); }
+.ws-content { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.ws-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 12px; border-bottom: 1px solid var(--border); flex: none; }
+.ws-crumbs { display: flex; align-items: center; gap: 2px; min-width: 0; flex: 1; overflow-x: auto; font-family: var(--card-mono); font-size: 11.5px; scrollbar-width: none; }
+.ws-crumbs::-webkit-scrollbar { display: none; }
 .ws-crumb { font: inherit; background: none; border: 0; color: var(--text-muted); cursor: pointer; padding: 2px 4px; border-radius: 4px; white-space: nowrap; }
 .ws-crumb:hover { background: var(--bg-hover); color: var(--text); }
 .ws-crumb.last { color: var(--text); font-weight: 600; }
-.ws-actions { display: flex; align-items: center; gap: 6px; flex: none; flex-wrap: wrap; }
-.ws-upload-bar { padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--bg-panel); font-size: 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex: none; }
-.ws-progress-track { flex: 1; height: 6px; border-radius: 999px; background: var(--border); overflow: hidden; min-width: 60px; }
-.ws-progress-fill { height: 100%; background: var(--accent); transition: width 100ms linear; }
-.ws-list { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 0; }
-.ws-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 12px; cursor: pointer; border-bottom: 1px solid transparent; }
+.ws-sep { color: var(--text-dim); user-select: none; }
+.ws-actions { display: flex; align-items: center; gap: 4px; flex: none; }
+.ws-inline-form { display: flex; align-items: center; gap: 6px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--bg-panel); flex: none; }
+.ws-input { flex: 1; font: inherit; font-size: 12px; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); min-width: 0; }
+.ws-input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.ws-notice { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 12px; font-size: 12px; border-bottom: 1px solid var(--border); background: var(--bg-panel); flex: none; }
+.ws-notice.info { color: var(--text-muted); }
+.ws-notice.success { color: var(--success, var(--accent)); }
+.ws-notice.warning { color: var(--warning, var(--text)); }
+.ws-notice.error { color: var(--danger, var(--text)); }
+.ws-upload-box { padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--bg-panel); display: flex; flex-direction: column; gap: 6px; flex: none; }
+.ws-upload-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
+.ws-upload-title { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ws-upload-sub { font-family: var(--card-mono); font-size: 11px; color: var(--text-muted); flex: none; }
+.ws-track { width: 100%; height: 5px; border-radius: 999px; background: var(--border); overflow: hidden; position: relative; }
+.ws-fill { height: 100%; background: var(--accent); border-radius: 999px; transition: width 120ms linear; }
+.ws-fill.indeterminate { width: 40% !important; position: absolute; left: 0; animation: ws-slide 1.1s ease-in-out infinite; }
+@keyframes ws-slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(300%); } }
+.ws-list { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 6px; }
+.ws-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 8px; border-radius: 6px; cursor: pointer; transition: background 100ms ease, outline-color 100ms ease; }
 .ws-row:hover { background: var(--bg-hover); }
+.ws-row.is-drop-target { background: color-mix(in srgb, var(--accent) 16%, var(--bg-panel)); outline: 1.5px dashed var(--accent); outline-offset: -1px; }
 .ws-row-main { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
-.ws-icon { width: 16px; text-align: center; flex: none; color: var(--text-muted); font-family: var(--card-mono); font-size: 12px; }
-.ws-name { font-family: var(--card-mono); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ws-row.dir .ws-name { font-weight: 600; }
-.ws-meta { font-family: var(--card-mono); font-size: 11px; color: var(--text-dim); flex: none; }
-.ws-row-btns { display: flex; gap: 4px; opacity: 0.7; flex: none; }
-.ws-row:hover .ws-row-btns { opacity: 1; }
-.ws-drop-hint { padding: 8px 12px; font-size: 11px; color: var(--text-dim); border-top: 1px solid var(--border); background: var(--bg-panel); display: flex; align-items: center; justify-content: space-between; gap: 8px; flex: none; }
-.ws-drop-overlay { position: absolute; inset: 0; background: color-mix(in srgb, var(--accent) 14%, var(--bg)); border: 2px dashed var(--accent); display: flex; align-items: center; justify-content: center; font-weight: 600; font-size: 14px; color: var(--text); z-index: 10; pointer-events: none; }
-.ws-preview { border-top: 1px solid var(--border); background: var(--bg-panel); display: flex; flex-direction: column; max-height: 45%; flex: none; }
-.ws-preview-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 12px; border-bottom: 1px solid var(--border); font-family: var(--card-mono); font-size: 12px; }
-.ws-preview-body { margin: 0; padding: 10px 12px; overflow: auto; font-family: var(--card-mono); font-size: 12px; line-height: 1.45; white-space: pre; color: var(--text); background: var(--bg); flex: 1; }
-.ws-term { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-.ws-term-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--bg-panel); flex: none; flex-wrap: wrap; }
-.ws-term-status { font-family: var(--card-mono); font-size: 11px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ws-term-out { flex: 1; min-height: 0; margin: 0; padding: 10px 12px; overflow: auto; font-family: var(--card-mono); font-size: 12px; line-height: 1.4; white-space: pre-wrap; word-break: break-word; background: var(--bg); color: var(--text); }
+.ws-row-ico { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; flex: none; color: var(--text-muted); }
+.ws-row.dir .ws-row-ico { color: var(--accent); }
+.ws-name { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+.ws-row.dir .ws-name { font-weight: 500; }
+.ws-size { font-family: var(--card-mono); font-size: 11px; color: var(--text-dim); flex: none; }
+.ws-row-actions { display: flex; align-items: center; gap: 2px; opacity: 0; transition: opacity 100ms ease; flex: none; }
+.ws-row:hover .ws-row-actions, .ws-row:focus-within .ws-row-actions { opacity: 1; }
+.ws-empty { padding: 28px 16px; color: var(--text-muted); font-size: 12.5px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 8px; }
+.ws-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 12px; border-top: 1px solid var(--border); background: var(--bg-panel); font-size: 11.5px; color: var(--text-dim); flex: none; }
+.ws-chk { display: inline-flex; align-items: center; gap: 5px; color: var(--text-muted); cursor: pointer; user-select: none; }
+.ws-preview { border-top: 1px solid var(--border); background: var(--bg-panel); display: flex; flex-direction: column; max-height: 44%; flex: none; }
+.ws-preview-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 12px; border-bottom: 1px solid var(--border); font-size: 12px; font-weight: 500; }
+.ws-preview-body { margin: 0; padding: 10px 12px; overflow: auto; font-family: var(--card-mono); font-size: 12px; line-height: 1.5; white-space: pre; color: var(--text); background: var(--bg); flex: 1; }
+.ws-drop-overlay { position: absolute; inset: 8px; border-radius: 10px; background: color-mix(in srgb, var(--accent) 12%, var(--bg)); border: 2px dashed var(--accent); display: none; flex-direction: column; align-items: center; justify-content: center; gap: 6px; z-index: 20; pointer-events: none; text-align: center; padding: 16px; }
+.ws.is-dragging .ws-drop-overlay { display: flex; }
+.ws-drop-title { font-size: 14px; font-weight: 600; color: var(--text); }
+.ws-drop-sub { font-family: var(--card-mono); font-size: 11.5px; color: var(--text-muted); }
+.ws-term-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--bg-panel); flex: none; }
+.ws-term-path { font-family: var(--card-mono); font-size: 11.5px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+.ws-term-out { flex: 1; min-height: 0; margin: 0; padding: 10px 12px; overflow: auto; font-family: var(--card-mono); font-size: 12px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; background: var(--bg); color: var(--text); }
 .ws-term-form { display: flex; gap: 6px; padding: 8px 12px; border-top: 1px solid var(--border); background: var(--bg-panel); flex: none; }
-.ws-term-input { flex: 1; font-family: var(--card-mono); font-size: 12px; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); }
+.ws-term-input { flex: 1; font-family: var(--card-mono); font-size: 12px; padding: 6px 9px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); min-width: 0; }
 .ws-term-input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
-.ws-chk { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--text-muted); cursor: pointer; }
+@media (prefers-reduced-motion: reduce) { .ws-fill.indeterminate { animation: none; width: 100% !important; } }
 `;
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
@@ -140,6 +166,37 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, t
   if (className) node.className = className;
   if (text !== undefined) node.textContent = text;
   return node;
+}
+
+function iconSvg(kind: "folder" | "file" | "link" | "upload" | "mkdir" | "refresh" | "pull" | "agent" | "close" | "up"): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "14");
+  svg.setAttribute("height", "14");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.5");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  const paths: Record<typeof kind, string[]> = {
+    folder: ["M2 4.5A1.5 1.5 0 0 1 3.5 3H6l1.5 1.5h5A1.5 1.5 0 0 1 14 6v5.5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5v-7Z"],
+    file: ["M4 2.5h5l3 3V13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.5a1 1 0 0 1 1-1Z", "M9 2.5V6h3"],
+    link: ["M6.5 9.5 9.5 6.5", "M7.5 4.5 9 3a2.5 2.5 0 0 1 3.5 3.5L11 8", "M8.5 11.5 7 13a2.5 2.5 0 0 1-3.5-3.5L5 8"],
+    upload: ["M8 10.5V3", "M5 6l3-3 3 3", "M3 12.5h10"],
+    mkdir: ["M2 4.5A1.5 1.5 0 0 1 3.5 3H6l1.5 1.5h5A1.5 1.5 0 0 1 14 6v5.5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5v-7Z", "M8 7v3.5", "M6.25 8.75h3.5"],
+    refresh: ["M13 8a5 5 0 1 1-1.3-3.4", "M13 2.8v2.4h-2.4"],
+    pull: ["M8 3v7.5", "M5 7.5 8 10.5l3-3", "M3 12.5h10"],
+    agent: ["M2.5 8h11", "M9.5 4.5 13 8l-3.5 3.5"],
+    close: ["M4 4l8 8", "M12 4l-8 8"],
+    up: ["M8 12.5V4", "M4.5 7.5 8 4l3.5 3.5"],
+  };
+  for (const d of paths[kind]) {
+    const p = document.createElementNS(SVG_NS, "path");
+    p.setAttribute("d", d);
+    svg.appendChild(p);
+  }
+  return svg;
 }
 
 function formatBytes(bytes: number): string {
@@ -158,55 +215,68 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-/** Recursively collects dropped files & folders via `webkitGetAsEntry` when supported. */
-async function collectDroppedFiles(transfer: DataTransfer): Promise<QueuedFile[]> {
-  const results: QueuedFile[] = [];
-  const items = transfer.items ? Array.from(transfer.items) : [];
-  const entries: unknown[] = [];
-  for (const item of items) {
-    const anyItem = item as unknown as { webkitGetAsEntry?: () => unknown };
-    if (typeof anyItem.webkitGetAsEntry === "function") {
-      const entry = anyItem.webkitGetAsEntry();
-      if (entry) entries.push(entry);
+/**
+ * Captures dropped entries/files SYNCHRONOUSLY while `DataTransfer` is still
+ * live in the `drop` event, then resolves nested folders asynchronously.
+ */
+function captureDrop(transfer: DataTransfer): Promise<QueuedFile[]> {
+  const rawEntries: unknown[] = [];
+  if (transfer.items) {
+    for (let i = 0; i < transfer.items.length; i += 1) {
+      const item = transfer.items[i] as unknown as { webkitGetAsEntry?: () => unknown };
+      if (typeof item.webkitGetAsEntry === "function") {
+        const entry = item.webkitGetAsEntry();
+        if (entry) rawEntries.push(entry);
+      }
     }
   }
-  if (entries.length > 0) {
-    const walk = async (entry: unknown, prefix: string): Promise<void> => {
-      const e = entry as {
-        isFile?: boolean;
-        isDirectory?: boolean;
-        name: string;
-        file?: (ok: (f: File) => void, err: () => void) => void;
-        createReader?: () => { readEntries: (ok: (batch: unknown[]) => void, err: () => void) => void };
-      };
-      if (e.isFile && typeof e.file === "function") {
-        const file = await new Promise<File | null>((resolve) => {
-          e.file!((f) => resolve(f), () => resolve(null));
-        });
-        if (file) results.push({ file, relativePath: prefix ? `${prefix}/${e.name}` : e.name });
-      } else if (e.isDirectory && typeof e.createReader === "function") {
-        const reader = e.createReader();
-        const children: unknown[] = [];
-        for (;;) {
-          const batch = await new Promise<unknown[]>((resolve) => {
-            reader.readEntries((b) => resolve(b), () => resolve([]));
+  const rawFiles: File[] = transfer.files ? Array.from(transfer.files) : [];
+
+  if (rawEntries.length > 0) {
+    return (async () => {
+      const results: QueuedFile[] = [];
+      const walk = async (entry: unknown, prefix: string): Promise<void> => {
+        const e = entry as {
+          isFile?: boolean;
+          isDirectory?: boolean;
+          name: string;
+          file?: (ok: (f: File) => void, err: () => void) => void;
+          createReader?: () => { readEntries: (ok: (batch: unknown[]) => void, err: () => void) => void };
+        };
+        if (e.isFile && typeof e.file === "function") {
+          const file = await new Promise<File | null>((resolve) => {
+            e.file!((f) => resolve(f), () => resolve(null));
           });
-          if (batch.length === 0) break;
-          children.push(...batch);
+          if (file) results.push({ file, relativePath: prefix ? `${prefix}/${e.name}` : e.name });
+        } else if (e.isDirectory && typeof e.createReader === "function") {
+          const reader = e.createReader();
+          const children: unknown[] = [];
+          for (;;) {
+            const batch = await new Promise<unknown[]>((resolve) => {
+              reader.readEntries((b) => resolve(b), () => resolve([]));
+            });
+            if (batch.length === 0) break;
+            children.push(...batch);
+          }
+          const nextPrefix = prefix ? `${prefix}/${e.name}` : e.name;
+          for (const child of children) await walk(child, nextPrefix);
         }
-        const nextPrefix = prefix ? `${prefix}/${e.name}` : e.name;
-        for (const child of children) await walk(child, nextPrefix);
-      }
-    };
-    for (const entry of entries) await walk(entry, "");
-    return results;
+      };
+      for (const entry of rawEntries) await walk(entry, "");
+      if (results.length > 0) return results;
+      return rawFiles.map((file) => ({
+        file,
+        relativePath: (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name,
+      }));
+    })();
   }
-  const files = transfer.files ? Array.from(transfer.files) : [];
-  for (const file of files) {
-    const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
-    results.push({ file, relativePath: rel });
-  }
-  return results;
+
+  return Promise.resolve(
+    rawFiles.map((file) => ({
+      file,
+      relativePath: (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name,
+    })),
+  );
 }
 
 export default function workspaceCard(initial: Card) {
@@ -215,15 +285,41 @@ export default function workspaceCard(initial: Card) {
   style.textContent = CSS;
   document.head.appendChild(style);
 
+  // Persistent outer shell: drag listeners & drop overlay live here so `render()`
+  // NEVER tears down the drop target while the user is dragging files over it.
   const root = el("div", "ws");
+  const content = el("div", "ws-content");
+  const overlay = el("div", "ws-drop-overlay");
+  const overlayTitle = el("div", "ws-drop-title", "Drop files or folders to upload");
+  const overlaySub = el("div", "ws-drop-sub", "");
+  overlay.append(overlayTitle, overlaySub);
+
+  const fileInput = document.createElement("input");
+  fileInput.type = "file";
+  fileInput.multiple = true;
+  fileInput.style.display = "none";
+
+  root.append(content, overlay, fileInput);
   card.el.appendChild(root);
 
   let strategy: SshUploadStrategy = "error";
   let autoTellAgent = true;
+  let showMkdir = false;
+  let mkdirDraft = "";
   let dragDepth = 0;
-  let dragging = false;
+  let dropTargetFolder = "";
+  let highlightedRow: HTMLElement | null = null;
 
-  // Upload queue state (client-side flow control driven by `props.uploadAck`).
+  function clearDropHighlight(): void {
+    if (highlightedRow) {
+      highlightedRow.classList.remove("is-drop-target");
+      highlightedRow = null;
+    }
+    dropTargetFolder = "";
+    root.classList.remove("is-dragging");
+  }
+
+  // Upload queue & two-hop progress state.
   let uploadQueue: QueuedFile[] = [];
   let uploadTotalCount = 0;
   let uploadDoneCount = 0;
@@ -232,11 +328,13 @@ export default function workspaceCard(initial: Card) {
     relativePath: string;
     bytes: Uint8Array;
     totalChunks: number;
-    sentChunks: number;
+    sentBytes: number;
+    phase: "uploading" | "pushing";
     endSent: boolean;
   } | null = null;
   let uploadedRemotePaths: string[] = [];
   let lastHandledAckKey = "";
+  let localError: string | null = null;
 
   // Terminal input history.
   const termHistory: string[] = [];
@@ -245,11 +343,6 @@ export default function workspaceCard(initial: Card) {
   let termPreEl: HTMLPreElement | null = null;
   let lastTermOutput = "";
 
-  const fileInput = document.createElement("input");
-  fileInput.type = "file";
-  fileInput.multiple = true;
-  fileInput.style.display = "none";
-  root.appendChild(fileInput);
   fileInput.addEventListener("change", () => {
     const picked = fileInput.files ? Array.from(fileInput.files) : [];
     fileInput.value = "";
@@ -257,6 +350,73 @@ export default function workspaceCard(initial: Card) {
       enqueueUploads(picked.map((file) => ({ file, relativePath: file.name })));
     }
   });
+
+  // Document-level drag-and-drop: never destroyed by `render()`.
+  // Hovering a folder row highlights that exact folder; hovering elsewhere drops into `currentDir`.
+  const updateDropTarget = (target: EventTarget | null) => {
+    const folderEl = target instanceof Element ? (target.closest("[data-drop-dir]") as HTMLElement | null) : null;
+    const folderName = folderEl?.getAttribute("data-drop-dir") ?? "";
+    if (folderEl && folderName) {
+      if (highlightedRow && highlightedRow !== folderEl) highlightedRow.classList.remove("is-drop-target");
+      highlightedRow = folderEl;
+      folderEl.classList.add("is-drop-target");
+      dropTargetFolder = folderName;
+      root.classList.remove("is-dragging");
+    } else {
+      if (highlightedRow) {
+        highlightedRow.classList.remove("is-drop-target");
+        highlightedRow = null;
+      }
+      dropTargetFolder = "";
+      overlaySub.textContent = `${card.props?.endpoint ?? ""}:${card.props?.currentDir ?? card.props?.remoteCwd ?? ""}`;
+      root.classList.add("is-dragging");
+    }
+  };
+  const onDragEnter = (event: DragEvent) => {
+    event.preventDefault();
+    if (!card.props?.connected || card.props.tab !== "files") return;
+    dragDepth += 1;
+    updateDropTarget(event.target);
+  };
+  const onDragOver = (event: DragEvent) => {
+    event.preventDefault();
+    if (!card.props?.connected || card.props.tab !== "files") {
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "none";
+      return;
+    }
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    updateDropTarget(event.target);
+  };
+  const onDragLeave = (event: DragEvent) => {
+    event.preventDefault();
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) clearDropHighlight();
+  };
+  const onDrop = (event: DragEvent) => {
+    event.preventDefault();
+    const targetFolder = dropTargetFolder;
+    dragDepth = 0;
+    clearDropHighlight();
+    if (!card.props?.connected || card.props.tab !== "files") return;
+    const transfer = event.dataTransfer;
+    if (!transfer) return;
+    void captureDrop(transfer).then((files) => {
+      if (files.length === 0) {
+        localError = "No files found in drop.";
+        render();
+        return;
+      }
+      localError = null;
+      const prefixed = targetFolder
+        ? files.map((item) => ({ file: item.file, relativePath: `${targetFolder}/${item.relativePath}` }))
+        : files;
+      enqueueUploads(prefixed);
+    });
+  };
+  document.addEventListener("dragenter", onDragEnter);
+  document.addEventListener("dragover", onDragOver);
+  document.addEventListener("dragleave", onDragLeave);
+  document.addEventListener("drop", onDrop);
 
   function enqueueUploads(items: QueuedFile[]): void {
     if (items.length === 0) return;
@@ -284,8 +444,16 @@ export default function workspaceCard(initial: Card) {
       render();
       return;
     }
-    const buffer = await next.file.arrayBuffer();
-    const bytes = new Uint8Array(buffer);
+    let bytes: Uint8Array;
+    try {
+      bytes = new Uint8Array(await next.file.arrayBuffer());
+    } catch {
+      localError = `Could not read ${next.relativePath} from browser.`;
+      uploadDoneCount += 1;
+      void startNextUpload();
+      render();
+      return;
+    }
     const id = `u_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
     const totalChunks = Math.ceil(bytes.length / CHUNK_BYTES);
     currentUpload = {
@@ -293,22 +461,28 @@ export default function workspaceCard(initial: Card) {
       relativePath: next.relativePath,
       bytes,
       totalChunks,
-      sentChunks: 0,
+      sentBytes: 0,
+      phase: "uploading",
       endSent: false,
     };
-    card.send({
+    const ok = card.send({
       type: "upload-start",
       id,
       relativePath: next.relativePath,
       size: bytes.length,
       strategy,
     });
+    if (!ok) {
+      localError = "Panel session is not ready to receive uploads. Try Sync.";
+      currentUpload = null;
+      uploadQueue = [];
+    }
     render();
   }
 
   function processUploadAck(ack: UploadAck | undefined): void {
     if (!ack || !currentUpload || ack.id !== currentUpload.id) return;
-    const key = `${ack.id}:${ack.nextIndex ?? ""}:${ack.done ? "1" : "0"}`;
+    const key = `${ack.id}:${ack.phase ?? ""}:${ack.nextIndex ?? ""}:${ack.done ? "1" : "0"}`;
     if (key === lastHandledAckKey) return;
     lastHandledAckKey = key;
 
@@ -322,11 +496,17 @@ export default function workspaceCard(initial: Card) {
       return;
     }
 
+    if (ack.phase === "pushing") {
+      currentUpload.phase = "pushing";
+      return;
+    }
+
     if (typeof ack.nextIndex === "number") {
       if (ack.nextIndex < currentUpload.totalChunks) {
         const start = ack.nextIndex * CHUNK_BYTES;
-        const slice = currentUpload.bytes.subarray(start, start + CHUNK_BYTES);
-        currentUpload.sentChunks = ack.nextIndex + 1;
+        const end = Math.min(start + CHUNK_BYTES, currentUpload.bytes.length);
+        const slice = currentUpload.bytes.subarray(start, end);
+        currentUpload.sentBytes = end;
         card.send({
           type: "upload-chunk",
           id: currentUpload.id,
@@ -335,6 +515,7 @@ export default function workspaceCard(initial: Card) {
         });
       } else if (!currentUpload.endSent) {
         currentUpload.endSent = true;
+        currentUpload.phase = "pushing";
         card.send({ type: "upload-end", id: currentUpload.id });
       }
     }
@@ -342,16 +523,13 @@ export default function workspaceCard(initial: Card) {
 
   function render(): void {
     const s = card.props;
-    // Preserve terminal scroll & draft across re-renders.
     const wasAtBottom = termPreEl
       ? termPreEl.scrollHeight - termPreEl.scrollTop - termPreEl.clientHeight < 24
       : true;
 
-    root.innerHTML = "";
-    root.appendChild(fileInput);
-
+    content.innerHTML = "";
     if (!s) {
-      root.appendChild(el("div", "ws-empty", "Loading SSH workspace…"));
+      content.appendChild(el("div", "ws-empty", "Connecting to SSH workspace…"));
       return;
     }
 
@@ -359,64 +537,71 @@ export default function workspaceCard(initial: Card) {
     const head = el("div", "ws-head");
     const idBox = el("div", "ws-id");
     idBox.appendChild(el("span", s.connected ? "ws-dot on" : "ws-dot"));
-    idBox.appendChild(
-      el("span", "ws-endpoint", s.connected ? `${s.endpoint}:${s.remoteCwd}` : "SSH Workspace (disconnected)"),
-    );
+    idBox.appendChild(el("span", "ws-host", s.connected ? (s.endpoint ?? "SSH") : "SSH Workspace"));
     head.appendChild(idBox);
 
+    const headRight = el("div", "ws-head-right");
     if (s.connected) {
-      const tabs = el("div", "ws-tabs");
-      const filesTab = el("button", s.tab === "files" ? "ws-tab active" : "ws-tab", "Files");
-      filesTab.type = "button";
-      filesTab.onclick = () => card.send({ type: "tab", tab: "files" });
-      const termTab = el("button", s.tab === "terminal" ? "ws-tab active" : "ws-tab", "Terminal");
-      termTab.type = "button";
-      termTab.onclick = () => card.send({ type: "tab", tab: "terminal" });
-      tabs.append(filesTab, termTab);
-      head.appendChild(tabs);
+      const seg = el("div", "ws-seg");
+      const filesBtn = el("button", s.tab === "files" ? "ws-seg-btn active" : "ws-seg-btn", "Files");
+      filesBtn.type = "button";
+      filesBtn.onclick = () => card.send({ type: "tab", tab: "files" });
+      const termBtn = el("button", s.tab === "terminal" ? "ws-seg-btn active" : "ws-seg-btn", "Terminal");
+      termBtn.type = "button";
+      termBtn.onclick = () => card.send({ type: "tab", tab: "terminal" });
+      seg.append(filesBtn, termBtn);
+      headRight.appendChild(seg);
     }
 
-    const syncBtn = el("button", "ws-btn", "Sync");
+    const syncBtn = el("button", "ws-icon-btn");
     syncBtn.type = "button";
-    syncBtn.title = "Sync with current /remote and /remote cd";
+    syncBtn.title = "Sync with /remote and /remote cd";
+    syncBtn.appendChild(iconSvg("refresh"));
     syncBtn.onclick = () => card.send({ type: "sync" });
-    head.appendChild(syncBtn);
-    root.appendChild(head);
+    headRight.appendChild(syncBtn);
+    head.appendChild(headRight);
+    content.appendChild(head);
 
-    if (s.notice) {
-      const notice = el("div", `ws-notice ${s.notice.level}`);
-      notice.appendChild(el("span", undefined, s.notice.text));
-      root.appendChild(notice);
+    if (localError) {
+      const n = el("div", "ws-notice error");
+      n.appendChild(el("span", undefined, localError));
+      const x = el("button", "ws-icon-btn");
+      x.type = "button";
+      x.appendChild(iconSvg("close"));
+      x.onclick = () => {
+        localError = null;
+        render();
+      };
+      n.appendChild(x);
+      content.appendChild(n);
+    } else if (s.notice) {
+      const n = el("div", `ws-notice ${s.notice.level}`);
+      n.appendChild(el("span", undefined, s.notice.text));
+      content.appendChild(n);
     }
 
     if (!s.connected) {
       const empty = el("div", "ws-empty");
       empty.appendChild(
-        el(
-          "div",
-          undefined,
-          s.refusal ?? "This session is not connected to a remote SSH server. Run /remote (pi-ssh-remote) to connect, then click Sync.",
-        ),
+        el("div", undefined, s.refusal ?? "Not connected. Run /remote (pi-ssh-remote), then click Refresh."),
       );
-      root.appendChild(empty);
+      content.appendChild(empty);
       return;
     }
 
-    const body = el("div", "ws-body");
     if (s.tab === "files") {
-      renderFiles(body, s);
+      renderFiles(content, s);
     } else {
-      renderTerminal(body, s, wasAtBottom);
+      renderTerminal(content, s, wasAtBottom);
     }
-    root.appendChild(body);
   }
 
-  function renderFiles(body: HTMLElement, s: State): void {
+  function renderFiles(container: HTMLElement, s: State): void {
     const remoteRoot = (s.remoteCwd ?? "/").replace(/\/+$/, "") || "/";
     const currentDir = (s.currentDir ?? remoteRoot).replace(/\/+$/, "") || "/";
 
-    // Toolbar: breadcrumbs + actions
-    const bar = el("div", "ws-toolbar");
+    // Breadcrumb + compact toolbar
+    const bar = el("div", "ws-bar");
     const crumbs = el("div", "ws-crumbs");
     const rel = currentDir === remoteRoot ? "" : currentDir.slice(remoteRoot.length + 1);
     const segments = rel ? rel.split("/").filter(Boolean) : [];
@@ -428,7 +613,7 @@ export default function workspaceCard(initial: Card) {
 
     let acc = remoteRoot;
     segments.forEach((seg, idx) => {
-      crumbs.appendChild(el("span", undefined, "/"));
+      crumbs.appendChild(el("span", "ws-sep", "/"));
       acc = `${acc}/${seg}`;
       const targetDir = acc;
       const btn = el("button", idx === segments.length - 1 ? "ws-crumb last" : "ws-crumb", seg);
@@ -440,7 +625,7 @@ export default function workspaceCard(initial: Card) {
 
     const actions = el("div", "ws-actions");
     const strat = el("select", "ws-select");
-    strat.title = "Conflict strategy when uploading";
+    strat.title = "If file already exists on remote";
     for (const opt of ["error", "skip", "overwrite"] as const) {
       const o = document.createElement("option");
       o.value = opt;
@@ -452,42 +637,80 @@ export default function workspaceCard(initial: Card) {
       strategy = strat.value as SshUploadStrategy;
     };
 
-    const mkdirBtn = el("button", "ws-btn", "+ Folder");
+    const mkdirBtn = el("button", "ws-icon-btn");
     mkdirBtn.type = "button";
+    mkdirBtn.title = "New remote folder";
+    mkdirBtn.appendChild(iconSvg("mkdir"));
     mkdirBtn.onclick = () => {
-      const name = window.prompt("New remote folder name:");
-      if (name && name.trim()) card.send({ type: "mkdir", name: name.trim() });
+      showMkdir = !showMkdir;
+      mkdirDraft = "";
+      render();
     };
 
-    const uploadBtn = el("button", "ws-btn primary", "Upload");
+    const uploadBtn = el("button", "ws-btn primary");
     uploadBtn.type = "button";
+    uploadBtn.append(iconSvg("upload"), "Upload");
     uploadBtn.onclick = () => fileInput.click();
 
-    const refreshBtn = el("button", "ws-btn", "↻");
-    refreshBtn.type = "button";
-    refreshBtn.title = "Refresh remote folder";
-    refreshBtn.onclick = () => card.send({ type: "ls", dir: currentDir });
-
-    actions.append(strat, mkdirBtn, uploadBtn, refreshBtn);
+    actions.append(strat, mkdirBtn, uploadBtn);
     bar.appendChild(actions);
-    body.appendChild(bar);
+    container.appendChild(bar);
 
-    // Upload progress bar
-    if (currentUpload) {
-      const upBar = el("div", "ws-upload-bar");
-      const pct = currentUpload.totalChunks > 0
-        ? Math.round((currentUpload.sentChunks / currentUpload.totalChunks) * 100)
-        : 100;
-      upBar.appendChild(
-        el("span", undefined, `Uploading ${uploadDoneCount + 1}/${uploadTotalCount}: ${currentUpload.relativePath} (${pct}%)`),
-      );
-      const track = el("div", "ws-progress-track");
-      const fill = el("div", "ws-progress-fill");
-      fill.style.width = `${pct}%`;
-      track.appendChild(fill);
-      upBar.appendChild(track);
-      const cancelBtn = el("button", "ws-btn small", "Cancel");
+    // Inline mkdir form (window.prompt is blocked in sandboxed iframes)
+    if (showMkdir) {
+      const form = el("form", "ws-inline-form");
+      const input = el("input", "ws-input");
+      input.type = "text";
+      input.placeholder = "New folder name…";
+      input.value = mkdirDraft;
+      input.oninput = () => {
+        mkdirDraft = input.value;
+      };
+      const okBtn = el("button", "ws-btn primary", "Create");
+      okBtn.type = "submit";
+      const cancelBtn = el("button", "ws-btn", "Cancel");
       cancelBtn.type = "button";
+      cancelBtn.onclick = () => {
+        showMkdir = false;
+        mkdirDraft = "";
+        render();
+      };
+      form.onsubmit = (event) => {
+        event.preventDefault();
+        const name = input.value.trim();
+        showMkdir = false;
+        mkdirDraft = "";
+        if (name) card.send({ type: "mkdir", name });
+        render();
+      };
+      form.append(input, okBtn, cancelBtn);
+      container.appendChild(form);
+      setTimeout(() => input.focus(), 0);
+    }
+
+    // Two-hop upload progress bar
+    if (currentUpload) {
+      const box = el("div", "ws-upload-box");
+      const top = el("div", "ws-upload-top");
+      const isPushing = currentUpload.phase === "pushing";
+      const totalBytes = currentUpload.bytes.length;
+      const pct = totalBytes > 0 ? Math.min(100, Math.round((currentUpload.sentBytes / totalBytes) * 100)) : 100;
+
+      const label = isPushing
+        ? `Transferring to ${s.endpoint}: ${currentUpload.relativePath}`
+        : `Uploading ${uploadDoneCount + 1}/${uploadTotalCount}: ${currentUpload.relativePath}`;
+      top.appendChild(el("span", "ws-upload-title", label));
+
+      const right = el("div", "ws-actions");
+      const subText = isPushing
+        ? "SSH…"
+        : `${formatBytes(currentUpload.sentBytes)} / ${formatBytes(totalBytes)} (${pct}%)`;
+      right.appendChild(el("span", "ws-upload-sub", subText));
+
+      const cancelBtn = el("button", "ws-icon-btn");
+      cancelBtn.type = "button";
+      cancelBtn.title = "Cancel upload";
+      cancelBtn.appendChild(iconSvg("close"));
       cancelBtn.onclick = () => {
         const id = currentUpload?.id;
         uploadQueue = [];
@@ -495,95 +718,76 @@ export default function workspaceCard(initial: Card) {
         if (id) card.send({ type: "upload-cancel", id });
         render();
       };
-      upBar.appendChild(cancelBtn);
-      body.appendChild(upBar);
-    }
+      right.appendChild(cancelBtn);
+      top.appendChild(right);
 
-    // Drag & drop handlers on the files body
-    body.ondragenter = (event) => {
-      event.preventDefault();
-      dragDepth += 1;
-      if (!dragging) {
-        dragging = true;
-        render();
-      }
-    };
-    body.ondragover = (event) => {
-      event.preventDefault();
-      if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
-    };
-    body.ondragleave = (event) => {
-      event.preventDefault();
-      dragDepth = Math.max(0, dragDepth - 1);
-      if (dragDepth === 0 && dragging) {
-        dragging = false;
-        render();
-      }
-    };
-    body.ondrop = (event) => {
-      event.preventDefault();
-      dragDepth = 0;
-      dragging = false;
-      const transfer = event.dataTransfer;
-      if (transfer) {
-        void collectDroppedFiles(transfer).then((files) => enqueueUploads(files));
-      } else {
-        render();
-      }
-    };
+      const track = el("div", "ws-track");
+      const fill = el("div", isPushing ? "ws-fill indeterminate" : "ws-fill");
+      if (!isPushing) fill.style.width = `${pct}%`;
+      track.appendChild(fill);
+
+      box.append(top, track);
+      container.appendChild(box);
+    }
 
     // File list
     const list = el("div", "ws-list");
     if (s.loading && s.entries.length === 0) {
-      list.appendChild(el("div", "ws-empty", "Loading remote directory…"));
+      list.appendChild(el("div", "ws-empty", "Loading remote folder…"));
     } else {
       if (currentDir !== remoteRoot) {
         const parent = currentDir.slice(0, currentDir.lastIndexOf("/")) || "/";
         const upRow = el("div", "ws-row dir");
         const upMain = el("div", "ws-row-main");
-        upMain.append(el("span", "ws-icon", "↩"), el("span", "ws-name", ".."));
+        const ico = el("span", "ws-row-ico");
+        ico.appendChild(iconSvg("up"));
+        upMain.append(ico, el("span", "ws-name", ".."));
         upRow.appendChild(upMain);
         upRow.onclick = () => card.send({ type: "ls", dir: parent });
         list.appendChild(upRow);
       }
 
       if (s.entries.length === 0) {
-        list.appendChild(el("div", "ws-empty", "Empty folder. Drop files or folders here to upload directly to the remote server."));
+        list.appendChild(el("div", "ws-empty", "Empty folder — drop files or folders here to upload."));
       }
 
       for (const entry of s.entries) {
         const fullPath = `${currentDir}/${entry.name}`;
         const row = el("div", entry.type === "d" ? "ws-row dir" : "ws-row");
+        if (entry.type === "d") row.setAttribute("data-drop-dir", entry.name);
         const main = el("div", "ws-row-main");
-        const icon = entry.type === "d" ? "▸" : entry.type === "l" ? "↪" : "·";
-        main.append(el("span", "ws-icon", icon), el("span", "ws-name", entry.name));
+        const ico = el("span", "ws-row-ico");
+        ico.appendChild(iconSvg(entry.type === "d" ? "folder" : entry.type === "l" ? "link" : "file"));
+        main.append(ico, el("span", "ws-name", entry.name));
         row.appendChild(main);
 
         if (entry.type === "f") {
-          row.appendChild(el("span", "ws-meta", formatBytes(entry.size)));
+          row.appendChild(el("span", "ws-size", formatBytes(entry.size)));
         }
 
-        const rowBtns = el("div", "ws-row-btns");
-        const tellBtn = el("button", "ws-btn small", "@ Agent");
+        const rowActions = el("div", "ws-row-actions");
+        const tellBtn = el("button", "ws-icon-btn");
         tellBtn.type = "button";
-        tellBtn.title = "Tell the agent this remote path";
+        tellBtn.title = "Send remote path to agent";
+        tellBtn.appendChild(iconSvg("agent"));
         tellBtn.onclick = (event) => {
           event.stopPropagation();
           card.send({ type: "tell-agent", paths: [fullPath], triggerTurn: false });
         };
-        rowBtns.appendChild(tellBtn);
+        rowActions.appendChild(tellBtn);
 
         if (entry.type === "f") {
-          const pullBtn = el("button", "ws-btn small", "Pull");
+          const pullBtn = el("button", "ws-icon-btn");
           pullBtn.type = "button";
-          pullBtn.title = "Download to local session folder";
+          pullBtn.title = "Pull to local folder";
+          pullBtn.appendChild(iconSvg("pull"));
           pullBtn.onclick = (event) => {
             event.stopPropagation();
             card.send({ type: "pull", path: fullPath, strategy });
           };
-          rowBtns.appendChild(pullBtn);
+          rowActions.appendChild(pullBtn);
         }
-        row.appendChild(rowBtns);
+        row.appendChild(rowActions);
 
         row.onclick = () => {
           if (entry.type === "d") card.send({ type: "ls", dir: fullPath });
@@ -593,35 +797,35 @@ export default function workspaceCard(initial: Card) {
       }
 
       if (s.totalEntries > s.entries.length) {
-        list.appendChild(
-          el("div", "ws-empty", `Showing first ${s.entries.length} of ${s.totalEntries} entries.`),
-        );
+        list.appendChild(el("div", "ws-empty", `Showing ${s.entries.length} of ${s.totalEntries} items.`));
       }
     }
-    body.appendChild(list);
+    container.appendChild(list);
 
-    // File preview drawer
+    // Preview drawer
     if (s.preview) {
       const pv = el("div", "ws-preview");
       const pvHead = el("div", "ws-preview-head");
       pvHead.appendChild(el("span", undefined, `${s.preview.name}${s.preview.truncated ? " (first 14 KB)" : ""}`));
       const pvBtns = el("div", "ws-actions");
-      const askBtn = el("button", "ws-btn small", "Ask agent");
+      const askBtn = el("button", "ws-btn ghost", "Ask agent");
       askBtn.type = "button";
       askBtn.onclick = () => card.send({ type: "tell-agent", paths: [s.preview!.path], triggerTurn: true });
-      const closeBtn = el("button", "ws-btn small", "Close");
+      const closeBtn = el("button", "ws-icon-btn");
       closeBtn.type = "button";
+      closeBtn.title = "Close preview";
+      closeBtn.appendChild(iconSvg("close"));
       closeBtn.onclick = () => card.send({ type: "close-preview" });
       pvBtns.append(askBtn, closeBtn);
       pvHead.appendChild(pvBtns);
       pv.appendChild(pvHead);
       pv.appendChild(el("pre", "ws-preview-body", s.preview.error ?? s.preview.content));
-      body.appendChild(pv);
+      container.appendChild(pv);
     }
 
-    // Bottom hint bar
-    const hint = el("div", "ws-drop-hint");
-    hint.appendChild(el("span", undefined, `Drop files or folders anywhere above → ${currentDir}`));
+    // Minimal footer
+    const foot = el("div", "ws-foot");
+    foot.appendChild(el("span", undefined, "Drop files or folders anywhere to upload"));
     const chkLabel = el("label", "ws-chk");
     const chk = document.createElement("input");
     chk.type = "checkbox";
@@ -629,51 +833,44 @@ export default function workspaceCard(initial: Card) {
     chk.onchange = () => {
       autoTellAgent = chk.checked;
     };
-    chkLabel.append(chk, "Notify agent on upload");
-    hint.appendChild(chkLabel);
-    body.appendChild(hint);
-
-    if (dragging) {
-      body.appendChild(el("div", "ws-drop-overlay", `Drop to upload to ${s.endpoint}:${currentDir}`));
-    }
+    chkLabel.append(chk, "Notify agent");
+    foot.appendChild(chkLabel);
+    container.appendChild(foot);
   }
 
-  function renderTerminal(body: HTMLElement, s: State, wasAtBottom: boolean): void {
-    const wrap = el("div", "ws-term");
+  function renderTerminal(container: HTMLElement, s: State, wasAtBottom: boolean): void {
     const bar = el("div", "ws-term-bar");
-    const statusText = `${s.terminal.status} · ${s.terminal.cwd ?? s.currentDir ?? s.remoteCwd}`;
-    bar.appendChild(el("span", "ws-term-status", statusText));
+    bar.appendChild(el("span", "ws-term-path", `${s.terminal.status} · ${s.terminal.cwd ?? s.currentDir ?? s.remoteCwd}`));
 
     const actions = el("div", "ws-actions");
-    const cdBtn = el("button", "ws-btn small", "cd workspace");
+    const cdBtn = el("button", "ws-btn ghost", "cd workspace");
     cdBtn.type = "button";
-    cdBtn.title = "Change shell directory to current remote folder";
     cdBtn.onclick = () => card.send({ type: "term-cd" });
 
-    const ctrlC = el("button", "ws-btn small", "Ctrl+C");
+    const ctrlC = el("button", "ws-btn ghost", "Ctrl+C");
     ctrlC.type = "button";
     ctrlC.onclick = () => card.send({ type: "term-input", data: "\x03" });
 
-    const clearBtn = el("button", "ws-btn small", "Clear");
+    const clearBtn = el("button", "ws-btn ghost", "Clear");
     clearBtn.type = "button";
     clearBtn.onclick = () => card.send({ type: "term-clear" });
 
-    const reconnectBtn = el("button", "ws-btn small", s.terminal.status === "connected" ? "Restart" : "Connect");
+    const reconnectBtn = el("button", "ws-btn ghost", s.terminal.status === "connected" ? "Restart" : "Connect");
     reconnectBtn.type = "button";
     reconnectBtn.onclick = () => card.send({ type: "term-start" });
 
     actions.append(cdBtn, ctrlC, clearBtn, reconnectBtn);
     bar.appendChild(actions);
-    wrap.appendChild(bar);
+    container.appendChild(bar);
 
-    const pre = el("pre", "ws-term-out", s.terminal.output || "(Terminal idle. Click Connect or type a command below.)");
+    const pre = el("pre", "ws-term-out", s.terminal.output || "Connecting…");
     termPreEl = pre;
-    wrap.appendChild(pre);
+    container.appendChild(pre);
 
     const form = el("form", "ws-term-form");
     const input = el("input", "ws-term-input");
     input.type = "text";
-    input.placeholder = `Run command on ${s.endpoint}…`;
+    input.placeholder = `Command on ${s.endpoint}…`;
     input.value = termDraft;
     input.oninput = () => {
       termDraft = input.value;
@@ -694,7 +891,7 @@ export default function workspaceCard(initial: Card) {
         card.send({ type: "term-input", data: "\x03" });
       }
     };
-    const sendBtn = el("button", "ws-btn primary", "Send");
+    const sendBtn = el("button", "ws-btn primary", "Run");
     sendBtn.type = "submit";
     form.onsubmit = (event) => {
       event.preventDefault();
@@ -709,8 +906,7 @@ export default function workspaceCard(initial: Card) {
       card.send({ type: "term-input", data: `${line}\n` });
     };
     form.append(input, sendBtn);
-    wrap.appendChild(form);
-    body.appendChild(wrap);
+    container.appendChild(form);
 
     if (wasAtBottom || s.terminal.output !== lastTermOutput) {
       lastTermOutput = s.terminal.output;
@@ -728,6 +924,10 @@ export default function workspaceCard(initial: Card) {
       render();
     },
     dispose() {
+      document.removeEventListener("dragenter", onDragEnter);
+      document.removeEventListener("dragover", onDragOver);
+      document.removeEventListener("dragleave", onDragLeave);
+      document.removeEventListener("drop", onDrop);
       uploadQueue = [];
       currentUpload = null;
       root.remove();
