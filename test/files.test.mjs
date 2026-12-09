@@ -154,7 +154,7 @@ function fakeSsh(answer = {}) {
 const target = { endpoint: "a@b:22", command: "ssh a@b", cwd: "/srv/training", argv: ["ssh", "a@b"] };
 
 test("a push streams the file itself and lets the far side decide the conflict", async () => {
-  const fake = fakeSsh();
+  const fake = fakeSsh({ stdin: true });
   const result = await pushLocalFile(target, "/srv/training/deep/two.bin", path.join(base, "tree", "deep", "two.bin"), "error", { spawnImpl: fake.spawn });
   assert.deepEqual(result, { outcome: "ok" });
   // The bytes, exactly, and a binary through unchanged.
