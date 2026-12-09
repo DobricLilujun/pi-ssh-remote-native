@@ -897,11 +897,19 @@ export function parseStructuredList(output: string, maxEntries = 300): { entries
 }
 
 /** Reads at most `maxBytes` of a plain remote file, refusing links and folders. */
-export function remotePreviewCommand(remotePath: string, maxBytes = 16 * 1024): string | null {
+export function remotePreviewCommand(remotePath: string, maxBytes = 24 * 1024): string | null {
   const segments = remotePath.split("/").filter((segment) => segment !== "");
   if (segments.length === 0 || segments.some((segment) => segment === "." || segment === "..")) return null;
   const word = quoteShellWord(remotePath.replace(/\/+$/, ""));
   return `set -u; if [ -L ${word} ]; then exit ${SSH_SYMLINK_EXIT}; fi; if [ -d ${word} ]; then exit ${SSH_NOT_FOLDER_EXIT}; fi; if [ -e ${word} ]; then head -c ${Math.max(1, Math.floor(maxBytes))} -- ${word}; else exit ${SSH_MISSING_EXIT}; fi`;
+}
+
+/** Reads a small remote binary file (e.g. image) as base64, refusing links, folders, or oversize files. */
+export function remoteBase64PreviewCommand(remotePath: string, maxBytes = 24 * 1024): string | null {
+  const segments = remotePath.split("/").filter((segment) => segment !== "");
+  if (segments.length === 0 || segments.some((segment) => segment === "." || segment === "..")) return null;
+  const word = quoteShellWord(remotePath.replace(/\/+$/, ""));
+  return `set -u; if [ -L ${word} ]; then exit ${SSH_SYMLINK_EXIT}; fi; if [ -d ${word} ]; then exit ${SSH_NOT_FOLDER_EXIT}; fi; if [ ! -e ${word} ]; then exit ${SSH_MISSING_EXIT}; fi; sz=$(wc -c < ${word}); if [ "$sz" -gt ${Math.max(1, Math.floor(maxBytes))} ]; then echo "TOO_LARGE:$sz"; else base64 ${word} | tr -d '\\n'; fi`;
 }
 
 /** Creates a folder inside `remoteDirectory`, walking segment-by-segment and refusing symlinks. */

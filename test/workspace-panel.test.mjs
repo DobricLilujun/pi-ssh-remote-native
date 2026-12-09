@@ -14,6 +14,7 @@ import { createJiti } from "jiti";
 const jiti = createJiti(import.meta.url);
 const {
   parseStructuredList,
+  remoteBase64PreviewCommand,
   remoteMkdirCommand,
   remotePreviewCommand,
   remoteShellCommand,
@@ -54,6 +55,9 @@ test("structured listing parses both python3 JSON and POSIX TSV fallback", () =>
 test("preview, mkdir, and shell commands quote paths and refuse traversal", () => {
   assert.ok(remotePreviewCommand("/srv/work/a b.txt", 1024).includes("head -c 1024 -- '/srv/work/a b.txt'"));
   assert.equal(remotePreviewCommand("/srv/work/../etc/passwd"), null);
+
+  assert.ok(remoteBase64PreviewCommand("/srv/work/img.png", 2048).includes("base64 /srv/work/img.png"));
+  assert.equal(remoteBase64PreviewCommand("/srv/work/../img.png"), null);
 
   assert.ok(remoteMkdirCommand("/srv/work", "sub/dir").includes('mkdir "$d"'));
   assert.equal(remoteMkdirCommand("/srv/work", "../escape"), null);
@@ -124,8 +128,12 @@ test("WorkspacePanelController tracks /remote cd, chunked upload refusals, tell-
   );
 
   const sentMessages = [];
+  const userMessages = [];
   const fakePi = {
     sendMessage: (msg, opts) => sentMessages.push({ msg, opts }),
+    sendUserMessage: async (content, opts) => {
+      userMessages.push({ content, opts });
+    },
   };
   let entries = [
     {
@@ -164,15 +172,21 @@ test("WorkspacePanelController tracks /remote cd, chunked upload refusals, tell-
     assert.equal(controller.state().uploadAck?.done, true);
     assert.equal(controller.state().uploadAck?.outcome, "error");
 
-    // Tell agent only accepts paths inside the session's remote workspace.
+    // Tell agent accepts absolute server paths and refuses `..` traversal.
     controller.handleMessage({
       type: "tell-agent",
-      paths: ["/srv/repo1/data.csv", "/etc/passwd"],
+      paths: ["/srv/repo1/data.csv", "/srv/repo1/../etc/passwd"],
       triggerTurn: false,
     });
     assert.equal(sentMessages.length, 1);
     assert.ok(sentMessages[0].msg.content.includes("/srv/repo1/data.csv"));
-    assert.ok(!sentMessages[0].msg.content.includes("/etc/passwd"));
+    assert.ok(!sentMessages[0].msg.content.includes("etc/passwd"));
+
+    // Right-click "Set as Pi root" invokes pi-ssh-remote's own `/remote cd`.
+    controller.handleMessage({ type: "set-root", dir: "/data/my project" });
+    assert.equal(userMessages.length, 1);
+    assert.equal(userMessages[0].content, "/remote cd '/data/my project'");
+    assert.equal(userMessages[0].opts?.expandPromptTemplates, true);
 
     // Simulating `/remote cd /srv/repo2`: syncFromSession updates currentDir.
     entries = [

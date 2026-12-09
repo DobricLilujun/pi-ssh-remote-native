@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.2
+
+- Full SSH server filesystem exploration: navigate all the way from `/` with
+  full clickable breadcrumbs, `cwd` jump-back button, and `Set root` button.
+- Right-click context menu on remote folders and files:
+  - Folder: **Set as Pi root (`/remote cd`)** (invokes `pi-ssh-remote`'s
+    `/remote cd` directly so routed tools switch immediately), **Open in
+    Terminal (`cd`)**, **Send path to agent**.
+  - File: **Preview here**, **Pull for Pi Web Files preview**, **Send path to
+    agent**, **Ask agent about file**.
+- Upgraded inline preview: line-numbered code view (up to 24 KB), inline image
+  rendering for small images, **Expand / Restore** full-panel toggle, **Copy**
+  button, and one-click **Pi Web Preview** (pulls locally so Pi Web's native
+  File Viewer opens it with full Markdown/syntax/PDF/CSV/image rendering).
+
 ## 0.2.1
 
 - Fix browser drag-and-drop upload in remote Pi Web sessions: drag listeners now

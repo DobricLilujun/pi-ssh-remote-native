@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { type Component, Key, matchesKey } from "@earendil-works/pi-tui";
+import { quoteShellWord } from "./shell-words.ts";
 import { readNativeConfig } from "./state.ts";
 import { RemoteTerminalSession, type TerminalSnapshot } from "./terminal.ts";
 import {
@@ -21,6 +22,7 @@ import {
   parseStructuredList,
   pullRemoteFile,
   pushLocalFile,
+  remoteBase64PreviewCommand,
   remoteMkdirCommand,
   remotePathInside,
   remotePreviewCommand,
@@ -31,10 +33,19 @@ import {
   type SshUploadStrategy,
 } from "./transfer.ts";
 
-/** Maximum preview text kept in `props()` so the JSON stays well under 64 KiB. */
-const PREVIEW_MAX_BYTES = 14 * 1024;
+/** Maximum preview payload kept in `props()` so the JSON stays well under 64 KiB. */
+const PREVIEW_MAX_BYTES = 24 * 1024;
 /** Maximum directory entries sent to the web card at once. */
 const LIST_MAX_ENTRIES = 250;
+
+const IMAGE_MIME: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".svg": "image/svg+xml",
+};
 
 export type WorkspaceTab = "files" | "terminal";
 
@@ -51,7 +62,9 @@ export interface UploadAck {
 export interface FilePreviewState {
   path: string;
   name: string;
+  kind: "text" | "image" | "binary";
   content: string;
+  dataUrl?: string;
   truncated: boolean;
   error?: string;
 }
@@ -84,11 +97,13 @@ export interface WorkspacePanelState {
 export type WorkspaceCardMessage =
   | { type: "tab"; tab: WorkspaceTab }
   | { type: "ls"; dir?: string }
+  | { type: "set-root"; dir: string }
   | { type: "sync" }
   | { type: "preview"; path: string }
   | { type: "close-preview" }
   | { type: "mkdir"; name: string }
   | { type: "pull"; path: string; strategy?: SshUploadStrategy }
+  | { type: "pull-preview"; path: string }
   | { type: "tell-agent"; paths: string[]; triggerTurn?: boolean }
   | { type: "upload-start"; id: string; relativePath: string; size: number; strategy: SshUploadStrategy }
   | { type: "upload-chunk"; id: string; index: number; data: string }
@@ -96,13 +111,14 @@ export type WorkspaceCardMessage =
   | { type: "upload-cancel"; id: string }
   | { type: "term-start" }
   | { type: "term-input"; data: string }
-  | { type: "term-cd" }
+  | { type: "term-cd"; dir?: string }
   | { type: "term-clear" }
   | { type: "term-stop" };
 
 interface ActiveUpload {
   id: string;
   relativePath: string;
+  baseDir: string;
   remotePath: string;
   strategy: SshUploadStrategy;
   expectedIndex: number;
@@ -232,6 +248,9 @@ export class WorkspacePanelController {
       case "ls":
         void this.refreshList(message.dir);
         return;
+      case "set-root":
+        void this.setWorkspaceRoot(message.dir);
+        return;
       case "preview":
         void this.openPreview(message.path);
         return;
@@ -243,7 +262,10 @@ export class WorkspacePanelController {
         void this.createFolder(message.name);
         return;
       case "pull":
-        void this.pullFile(message.path, message.strategy ?? "error");
+        void this.pullFile(message.path, message.strategy ?? "error", false);
+        return;
+      case "pull-preview":
+        void this.pullFile(message.path, "overwrite", true);
         return;
       case "tell-agent":
         this.tellAgent(message.paths, message.triggerTurn === true);
@@ -275,9 +297,13 @@ export class WorkspacePanelController {
         return;
       case "term-cd":
         if (this.workspace) {
-          const dir = this.currentDir ?? this.workspace.target.cwd;
+          const dir = message.dir && message.dir.startsWith("/")
+            ? path.posix.normalize(message.dir)
+            : (this.currentDir ?? this.workspace.target.cwd);
+          this.tab = "terminal";
           if (!this.terminal.isRunning()) this.terminal.start(this.workspace.target, dir);
           else this.terminal.cd(dir);
+          this.redraw();
         }
         return;
       case "term-clear":
@@ -301,11 +327,12 @@ export class WorkspacePanelController {
       return;
     }
     const base = this.workspace.target.cwd;
-    const dir = requestedDir
-      ? (requestedDir.startsWith("/") ? path.posix.normalize(requestedDir) : joinRemote(base, requestedDir))
+    const raw = requestedDir
+      ? (requestedDir.startsWith("/") ? requestedDir : joinRemote(this.currentDir ?? base, requestedDir))
       : (this.currentDir ?? base);
-    if (!dir || remotePathInside(dir, base) === null) {
-      this.notice = { level: "warning", text: "Cannot navigate outside the session's remote workspace." };
+    const dir = raw ? path.posix.normalize(raw) : null;
+    if (!dir || !dir.startsWith("/")) {
+      this.notice = { level: "warning", text: "Invalid remote directory path." };
       this.redraw();
       return;
     }
@@ -330,14 +357,85 @@ export class WorkspacePanelController {
     this.redraw();
   }
 
-  private async openPreview(remotePath: string): Promise<void> {
+  /**
+   * Sets Pi's active remote working directory via `pi-ssh-remote`'s own
+   * `/remote cd` command so routed tools (`read`, `write`, `edit`, `bash`)
+   * immediately adopt this folder as their root.
+   */
+  private async setWorkspaceRoot(requestedDir: string): Promise<void> {
     if (!this.workspace) return;
-    if (remotePathInside(remotePath, this.workspace.target.cwd) === null) {
-      this.notice = { level: "warning", text: "That path is outside the session's remote workspace." };
+    const dir = requestedDir?.startsWith("/") ? path.posix.normalize(requestedDir) : null;
+    if (!dir || !dir.startsWith("/")) {
+      this.notice = { level: "error", text: "Invalid remote directory." };
       this.redraw();
       return;
     }
-    const command = remotePreviewCommand(remotePath, PREVIEW_MAX_BYTES + 1);
+    try {
+      await this.pi.sendUserMessage(`/remote cd ${quoteShellWord(dir)}`, { expandPromptTemplates: true });
+    } catch (error) {
+      this.notice = {
+        level: "error",
+        text: `Could not run /remote cd: ${error instanceof Error ? error.message : String(error)}`,
+      };
+      this.redraw();
+      return;
+    }
+    if (this.disposed) return;
+    this.notice = { level: "success", text: `Remote workspace root set to ${dir}` };
+    this.syncFromSession(true);
+    // Re-sync shortly after in case `/remote cd` finished asynchronously.
+    setTimeout(() => {
+      if (!this.disposed) this.syncFromSession(true);
+    }, 350);
+  }
+
+  private async openPreview(remotePath: string): Promise<void> {
+    if (!this.workspace) return;
+    const normalized = remotePath.startsWith("/") ? path.posix.normalize(remotePath) : null;
+    if (!normalized) return;
+    const name = path.posix.basename(normalized);
+    const ext = path.posix.extname(name).toLowerCase();
+    const mime = IMAGE_MIME[ext];
+
+    if (mime) {
+      const cmd = remoteBase64PreviewCommand(normalized, PREVIEW_MAX_BYTES);
+      if (!cmd) return;
+      const run = await runOverSsh(this.workspace.target, cmd, {
+        timeoutMs: 20_000,
+        maxStdoutBytes: 40 * 1024,
+      });
+      if (this.disposed) return;
+      if (run.outcome !== "ok") {
+        this.preview = { path: normalized, name, kind: "binary", content: "", truncated: false, error: run.error ?? "Could not read image." };
+        this.redraw();
+        return;
+      }
+      const out = run.stdout.trim();
+      if (out.startsWith("TOO_LARGE:")) {
+        const sz = Number(out.slice("TOO_LARGE:".length)) || 0;
+        this.preview = {
+          path: normalized,
+          name,
+          kind: "binary",
+          content: `Image (${Math.round(sz / 1024)} KB) is larger than the inline preview limit. Click "Open in Pi Web Files" to pull and view it in Pi Web's native viewer.`,
+          truncated: true,
+        };
+        this.redraw();
+        return;
+      }
+      this.preview = {
+        path: normalized,
+        name,
+        kind: "image",
+        content: "",
+        dataUrl: `data:${mime};base64,${out}`,
+        truncated: false,
+      };
+      this.redraw();
+      return;
+    }
+
+    const command = remotePreviewCommand(normalized, PREVIEW_MAX_BYTES + 1);
     if (!command) return;
     const run = await runOverSsh(this.workspace.target, command, {
       timeoutMs: 20_000,
@@ -346,8 +444,9 @@ export class WorkspacePanelController {
     if (this.disposed) return;
     if (run.outcome !== "ok") {
       this.preview = {
-        path: remotePath,
-        name: path.posix.basename(remotePath),
+        path: normalized,
+        name,
+        kind: "text",
         content: "",
         truncated: false,
         error: run.error ?? "Could not read file.",
@@ -355,10 +454,22 @@ export class WorkspacePanelController {
       this.redraw();
       return;
     }
+    if (run.stdout.includes("\u0000")) {
+      this.preview = {
+        path: normalized,
+        name,
+        kind: "binary",
+        content: `Binary file (${name}). Click "Open in Pi Web Files" to pull it locally and view it in Pi Web's File Viewer.`,
+        truncated: false,
+      };
+      this.redraw();
+      return;
+    }
     const truncated = Buffer.byteLength(run.stdout, "utf8") > PREVIEW_MAX_BYTES;
     this.preview = {
-      path: remotePath,
-      name: path.posix.basename(remotePath),
+      path: normalized,
+      name,
+      kind: "text",
       content: truncated ? run.stdout.slice(0, PREVIEW_MAX_BYTES) : run.stdout,
       truncated,
     };
@@ -385,23 +496,29 @@ export class WorkspacePanelController {
     await this.refreshList(this.currentDir);
   }
 
-  private async pullFile(remotePath: string, strategy: SshUploadStrategy): Promise<void> {
+  private async pullFile(remotePath: string, strategy: SshUploadStrategy, forPreview: boolean): Promise<void> {
     if (!this.workspace) return;
-    const localPath = localFileForRemote(remotePath, this.workspace.target.cwd, this.workspace.sessionCwd);
-    if (!localPath) {
-      this.notice = { level: "error", text: "Cannot map that remote path into this session's local folder." };
-      this.redraw();
-      return;
-    }
+    const mapped = localFileForRemote(remotePath, this.workspace.target.cwd, this.workspace.sessionCwd);
+    const localPath = mapped ?? (
+      forPreview
+        ? path.join(this.workspace.sessionCwd, ".ssh-preview", path.posix.basename(remotePath))
+        : path.join(this.workspace.sessionCwd, path.posix.basename(remotePath))
+    );
     fs.mkdirSync(path.dirname(localPath), { recursive: true });
     const native = readNativeConfig();
     const maxBytes = native.config.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
     const run = await pullRemoteFile(this.workspace.target, remotePath, localPath, strategy, { maxBytes });
     if (this.disposed) return;
+    const relLocal = path.relative(this.workspace.sessionCwd, localPath);
     if (run.outcome === "ok") {
-      this.notice = { level: "success", text: `Pulled to ${localPath}` };
+      this.notice = {
+        level: "success",
+        text: forPreview
+          ? `Pulled to ${relLocal} — click it in Pi Web Files for full native preview`
+          : `Pulled to ${relLocal}`,
+      };
     } else if (run.outcome === "exists") {
-      this.notice = { level: "warning", text: `Already exists locally: ${localPath}` };
+      this.notice = { level: "warning", text: `Already exists locally: ${relLocal}` };
     } else {
       this.notice = { level: "error", text: run.error ?? "Pull failed." };
     }
@@ -410,13 +527,13 @@ export class WorkspacePanelController {
 
   private tellAgent(paths: string[], triggerTurn: boolean): void {
     if (!this.workspace || !Array.isArray(paths) || paths.length === 0) return;
-    const safe = paths.filter((p) => typeof p === "string" && remotePathInside(p, this.workspace!.target.cwd) !== null);
+    const safe = paths.filter((p) => typeof p === "string" && p.startsWith("/") && !p.split("/").includes(".."));
     if (safe.length === 0) return;
     const list = safe.map((p) => `- \`${p}\``).join("\n");
     this.pi.sendMessage(
       {
         customType: "ssh-remote-files",
-        content: `Files in remote SSH workspace (${this.workspace.target.endpoint}):\n${list}`,
+        content: `Files on remote SSH server (${this.workspace.target.endpoint}):\n${list}`,
         display: true,
       },
       { triggerTurn },
@@ -448,7 +565,7 @@ export class WorkspacePanelController {
       return;
     }
     const remotePath = joinRemote(this.currentDir, message.relativePath);
-    if (!remotePath || remotePathInside(remotePath, this.workspace.target.cwd) === null) {
+    if (!remotePath || remotePathInside(remotePath, this.currentDir) === null) {
       this.uploadAck = { id: message.id, done: true, outcome: "error", error: "Invalid relative upload path." };
       this.redraw();
       return;
@@ -459,6 +576,7 @@ export class WorkspacePanelController {
     this.activeUpload = {
       id: message.id,
       relativePath: message.relativePath,
+      baseDir: this.currentDir,
       remotePath,
       strategy: message.strategy === "overwrite" || message.strategy === "skip" ? message.strategy : "error",
       expectedIndex: 0,
@@ -512,9 +630,13 @@ export class WorkspacePanelController {
     this.redraw();
     let result: { outcome: "ok" | "exists" | "skipped" | "error"; error?: string };
     try {
-      result = await this.pushImpl(this.workspace.target, active.remotePath, active.tempFile, active.strategy, {
-        maxBytes: active.maxBytes,
-      });
+      result = await this.pushImpl(
+        { ...this.workspace.target, cwd: active.baseDir },
+        active.remotePath,
+        active.tempFile,
+        active.strategy,
+        { maxBytes: active.maxBytes },
+      );
     } finally {
       try {
         fs.rmSync(path.dirname(active.tempFile), { recursive: true, force: true });

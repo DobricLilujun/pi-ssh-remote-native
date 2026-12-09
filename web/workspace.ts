@@ -24,7 +24,9 @@ type UploadAck = {
 type FilePreviewState = {
   path: string;
   name: string;
+  kind?: "text" | "image" | "binary";
   content: string;
+  dataUrl?: string;
   truncated: boolean;
   error?: string;
 };
@@ -145,9 +147,23 @@ html, body, #card { height: 100%; margin: 0; padding: 0 !important; overflow: hi
 .ws-empty { padding: 28px 16px; color: var(--text-muted); font-size: 12.5px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 8px; }
 .ws-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 12px; border-top: 1px solid var(--border); background: var(--bg-panel); font-size: 11.5px; color: var(--text-dim); flex: none; }
 .ws-chk { display: inline-flex; align-items: center; gap: 5px; color: var(--text-muted); cursor: pointer; user-select: none; }
-.ws-preview { border-top: 1px solid var(--border); background: var(--bg-panel); display: flex; flex-direction: column; max-height: 44%; flex: none; }
-.ws-preview-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 12px; border-bottom: 1px solid var(--border); font-size: 12px; font-weight: 500; }
-.ws-preview-body { margin: 0; padding: 10px 12px; overflow: auto; font-family: var(--card-mono); font-size: 12px; line-height: 1.5; white-space: pre; color: var(--text); background: var(--bg); flex: 1; }
+.ws-preview { border-top: 1px solid var(--border); background: var(--bg-panel); display: flex; flex-direction: column; max-height: 48%; flex: none; }
+.ws-preview.expanded { position: absolute; inset: 0; max-height: none; z-index: 15; border-top: 0; }
+.ws-preview-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 12px; border-bottom: 1px solid var(--border); font-size: 12px; font-weight: 500; flex: none; }
+.ws-preview-body { margin: 0; padding: 8px 0; overflow: auto; font-family: var(--card-mono); font-size: 12px; line-height: 1.5; color: var(--text); background: var(--bg); flex: 1; }
+.ws-code-table { width: 100%; border-collapse: collapse; table-layout: auto; }
+.ws-code-ln { width: 1%; min-width: 34px; padding: 0 10px 0 12px; text-align: right; color: var(--text-dim); user-select: none; vertical-align: top; }
+.ws-code-txt { padding: 0 12px 0 4px; white-space: pre; vertical-align: top; }
+.ws-preview-img { display: block; max-width: 100%; max-height: 100%; margin: 12px auto; border-radius: 6px; border: 1px solid var(--border); }
+.ws-preview-msg { padding: 16px; color: var(--text-muted); font-family: var(--card-ui); font-size: 12.5px; display: flex; flex-direction: column; gap: 10px; align-items: flex-start; }
+.ws-ctx { position: fixed; z-index: 40; min-width: 185px; padding: 4px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-panel); box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28); display: flex; flex-direction: column; gap: 2px; }
+.ws-ctx-item { font: inherit; font-size: 12px; text-align: left; padding: 6px 10px; border: 0; border-radius: 5px; background: transparent; color: var(--text); cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ws-ctx-item:hover { background: var(--bg-hover); }
+.ws-ctx-item.accent { color: var(--accent); font-weight: 500; }
+.ws-ctx-sep { height: 1px; background: var(--border); margin: 2px 4px; }
+.ws-badge { font-family: var(--card-mono); font-size: 10.5px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg); color: var(--text-muted); cursor: pointer; flex: none; }
+.ws-badge:hover { color: var(--text); border-color: var(--accent); }
+.ws-badge.active { color: var(--accent); border-color: var(--accent); }
 .ws-drop-overlay { position: absolute; inset: 8px; border-radius: 10px; background: color-mix(in srgb, var(--accent) 12%, var(--bg)); border: 2px dashed var(--accent); display: none; flex-direction: column; align-items: center; justify-content: center; gap: 6px; z-index: 20; pointer-events: none; text-align: center; padding: 16px; }
 .ws.is-dragging .ws-drop-overlay { display: flex; }
 .ws-drop-title { font-size: 14px; font-weight: 600; color: var(--text); }
@@ -306,6 +322,8 @@ export default function workspaceCard(initial: Card) {
   let autoTellAgent = true;
   let showMkdir = false;
   let mkdirDraft = "";
+  let previewExpanded = false;
+  let contextMenu: { x: number; y: number; entry: RemoteDirEntry; fullPath: string } | null = null;
   let dragDepth = 0;
   let dropTargetFolder = "";
   let highlightedRow: HTMLElement | null = null;
@@ -413,6 +431,13 @@ export default function workspaceCard(initial: Card) {
       enqueueUploads(prefixed);
     });
   };
+  const onDocClick = () => {
+    if (contextMenu) {
+      contextMenu = null;
+      render();
+    }
+  };
+  document.addEventListener("click", onDocClick);
   document.addEventListener("dragenter", onDragEnter);
   document.addEventListener("dragover", onDragOver);
   document.addEventListener("dragleave", onDragLeave);
@@ -600,20 +625,20 @@ export default function workspaceCard(initial: Card) {
     const remoteRoot = (s.remoteCwd ?? "/").replace(/\/+$/, "") || "/";
     const currentDir = (s.currentDir ?? remoteRoot).replace(/\/+$/, "") || "/";
 
-    // Breadcrumb + compact toolbar
+    // Breadcrumb from `/` (full server navigation) + quick cwd/set-root controls
     const bar = el("div", "ws-bar");
     const crumbs = el("div", "ws-crumbs");
-    const rel = currentDir === remoteRoot ? "" : currentDir.slice(remoteRoot.length + 1);
-    const segments = rel ? rel.split("/").filter(Boolean) : [];
+    const segments = currentDir === "/" ? [] : currentDir.split("/").filter(Boolean);
 
-    const rootBtn = el("button", segments.length === 0 ? "ws-crumb last" : "ws-crumb", remoteRoot);
+    const rootBtn = el("button", segments.length === 0 ? "ws-crumb last" : "ws-crumb", "/");
     rootBtn.type = "button";
-    rootBtn.onclick = () => card.send({ type: "ls", dir: remoteRoot });
+    rootBtn.title = "Server root /";
+    rootBtn.onclick = () => card.send({ type: "ls", dir: "/" });
     crumbs.appendChild(rootBtn);
 
-    let acc = remoteRoot;
+    let acc = "";
     segments.forEach((seg, idx) => {
-      crumbs.appendChild(el("span", "ws-sep", "/"));
+      if (idx > 0) crumbs.appendChild(el("span", "ws-sep", "/"));
       acc = `${acc}/${seg}`;
       const targetDir = acc;
       const btn = el("button", idx === segments.length - 1 ? "ws-crumb last" : "ws-crumb", seg);
@@ -624,6 +649,20 @@ export default function workspaceCard(initial: Card) {
     bar.appendChild(crumbs);
 
     const actions = el("div", "ws-actions");
+    if (currentDir !== remoteRoot) {
+      const setRootBtn = el("button", "ws-badge active", "Set root");
+      setRootBtn.type = "button";
+      setRootBtn.title = `Run /remote cd ${currentDir}`;
+      setRootBtn.onclick = () => card.send({ type: "set-root", dir: currentDir });
+      actions.appendChild(setRootBtn);
+
+      const cwdBtn = el("button", "ws-badge", "cwd");
+      cwdBtn.type = "button";
+      cwdBtn.title = `Jump back to Pi workspace (${remoteRoot})`;
+      cwdBtn.onclick = () => card.send({ type: "ls", dir: remoteRoot });
+      actions.appendChild(cwdBtn);
+    }
+
     const strat = el("select", "ws-select");
     strat.title = "If file already exists on remote";
     for (const opt of ["error", "skip", "overwrite"] as const) {
@@ -735,7 +774,7 @@ export default function workspaceCard(initial: Card) {
     if (s.loading && s.entries.length === 0) {
       list.appendChild(el("div", "ws-empty", "Loading remote folder…"));
     } else {
-      if (currentDir !== remoteRoot) {
+      if (currentDir !== "/") {
         const parent = currentDir.slice(0, currentDir.lastIndexOf("/")) || "/";
         const upRow = el("div", "ws-row dir");
         const upMain = el("div", "ws-row-main");
@@ -752,9 +791,20 @@ export default function workspaceCard(initial: Card) {
       }
 
       for (const entry of s.entries) {
-        const fullPath = `${currentDir}/${entry.name}`;
+        const fullPath = currentDir === "/" ? `/${entry.name}` : `${currentDir}/${entry.name}`;
         const row = el("div", entry.type === "d" ? "ws-row dir" : "ws-row");
         if (entry.type === "d") row.setAttribute("data-drop-dir", entry.name);
+        row.oncontextmenu = (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          contextMenu = {
+            x: Math.min(event.clientX, Math.max(8, window.innerWidth - 210)),
+            y: Math.min(event.clientY, Math.max(8, window.innerHeight - 160)),
+            entry,
+            fullPath,
+          };
+          render();
+        };
         const main = el("div", "ws-row-main");
         const ico = el("span", "ws-row-ico");
         ico.appendChild(iconSvg(entry.type === "d" ? "folder" : entry.type === "l" ? "link" : "file"));
@@ -802,30 +852,129 @@ export default function workspaceCard(initial: Card) {
     }
     container.appendChild(list);
 
-    // Preview drawer
+    // Preview drawer (line-numbered text, inline image, or pull for Pi Web Files preview)
     if (s.preview) {
-      const pv = el("div", "ws-preview");
+      const pv = el("div", previewExpanded ? "ws-preview expanded" : "ws-preview");
       const pvHead = el("div", "ws-preview-head");
-      pvHead.appendChild(el("span", undefined, `${s.preview.name}${s.preview.truncated ? " (first 14 KB)" : ""}`));
+      pvHead.appendChild(el("span", undefined, `${s.preview.name}${s.preview.truncated ? " (first 24 KB)" : ""}`));
       const pvBtns = el("div", "ws-actions");
+
+      const piPreviewBtn = el("button", "ws-btn ghost", "Pi Web Preview");
+      piPreviewBtn.type = "button";
+      piPreviewBtn.title = "Pull locally to open with Pi Web's native File Viewer (Markdown, syntax highlight, PDF, CSV, images)";
+      piPreviewBtn.onclick = () => card.send({ type: "pull-preview", path: s.preview!.path });
+
+      if (!s.preview.error && s.preview.kind !== "image" && s.preview.kind !== "binary") {
+        const copyBtn = el("button", "ws-btn ghost", "Copy");
+        copyBtn.type = "button";
+        copyBtn.onclick = () => {
+          void navigator.clipboard?.writeText(s.preview?.content ?? "");
+        };
+        pvBtns.appendChild(copyBtn);
+      }
+
       const askBtn = el("button", "ws-btn ghost", "Ask agent");
       askBtn.type = "button";
       askBtn.onclick = () => card.send({ type: "tell-agent", paths: [s.preview!.path], triggerTurn: true });
+
+      const expandBtn = el("button", "ws-btn ghost", previewExpanded ? "Restore" : "Expand");
+      expandBtn.type = "button";
+      expandBtn.onclick = () => {
+        previewExpanded = !previewExpanded;
+        render();
+      };
+
       const closeBtn = el("button", "ws-icon-btn");
       closeBtn.type = "button";
       closeBtn.title = "Close preview";
       closeBtn.appendChild(iconSvg("close"));
-      closeBtn.onclick = () => card.send({ type: "close-preview" });
-      pvBtns.append(askBtn, closeBtn);
+      closeBtn.onclick = () => {
+        previewExpanded = false;
+        card.send({ type: "close-preview" });
+      };
+      pvBtns.append(piPreviewBtn, askBtn, expandBtn, closeBtn);
       pvHead.appendChild(pvBtns);
       pv.appendChild(pvHead);
-      pv.appendChild(el("pre", "ws-preview-body", s.preview.error ?? s.preview.content));
+
+      const pvBody = el("div", "ws-preview-body");
+      if (s.preview.error) {
+        pvBody.appendChild(el("div", "ws-preview-msg", s.preview.error));
+      } else if (s.preview.kind === "image" && s.preview.dataUrl) {
+        const img = document.createElement("img");
+        img.className = "ws-preview-img";
+        img.src = s.preview.dataUrl;
+        img.alt = s.preview.name;
+        pvBody.appendChild(img);
+      } else if (s.preview.kind === "binary") {
+        const box = el("div", "ws-preview-msg");
+        box.appendChild(el("div", undefined, s.preview.content));
+        const pullOpen = el("button", "ws-btn primary", "Pull for Pi Web Files preview");
+        pullOpen.type = "button";
+        pullOpen.onclick = () => card.send({ type: "pull-preview", path: s.preview!.path });
+        box.appendChild(pullOpen);
+        pvBody.appendChild(box);
+      } else {
+        const table = document.createElement("table");
+        table.className = "ws-code-table";
+        const tbody = document.createElement("tbody");
+        const lines = s.preview.content.split("\n");
+        for (let i = 0; i < lines.length; i += 1) {
+          const tr = document.createElement("tr");
+          const ln = document.createElement("td");
+          ln.className = "ws-code-ln";
+          ln.textContent = String(i + 1);
+          const txt = document.createElement("td");
+          txt.className = "ws-code-txt";
+          txt.textContent = lines[i];
+          tr.append(ln, txt);
+          tbody.appendChild(tr);
+        }
+        table.appendChild(tbody);
+        pvBody.appendChild(table);
+      }
+      pv.appendChild(pvBody);
       container.appendChild(pv);
+    }
+
+    // Right-click context menu
+    if (contextMenu) {
+      const { x, y, entry, fullPath } = contextMenu;
+      const menu = el("div", "ws-ctx");
+      menu.style.left = `${x}px`;
+      menu.style.top = `${y}px`;
+      menu.onclick = (event) => event.stopPropagation();
+
+      const addItem = (label: string, onClick: () => void, accent = false) => {
+        const btn = el("button", accent ? "ws-ctx-item accent" : "ws-ctx-item", label);
+        btn.type = "button";
+        btn.onclick = () => {
+          contextMenu = null;
+          onClick();
+          render();
+        };
+        menu.appendChild(btn);
+      };
+
+      if (entry.type === "d") {
+        addItem("Set as Pi root (/remote cd)", () => card.send({ type: "set-root", dir: fullPath }), true);
+        addItem("Open in Terminal (cd)", () => card.send({ type: "term-cd", dir: fullPath }));
+        menu.appendChild(el("div", "ws-ctx-sep"));
+        addItem("Send path to agent", () => card.send({ type: "tell-agent", paths: [fullPath], triggerTurn: false }));
+      } else if (entry.type === "f") {
+        addItem("Preview here", () => card.send({ type: "preview", path: fullPath }));
+        addItem("Pull for Pi Web Files preview", () => card.send({ type: "pull-preview", path: fullPath }), true);
+        menu.appendChild(el("div", "ws-ctx-sep"));
+        addItem("Send path to agent", () => card.send({ type: "tell-agent", paths: [fullPath], triggerTurn: false }));
+        addItem("Ask agent about file", () => card.send({ type: "tell-agent", paths: [fullPath], triggerTurn: true }));
+      } else {
+        addItem("Send path to agent", () => card.send({ type: "tell-agent", paths: [fullPath], triggerTurn: false }));
+      }
+      container.appendChild(menu);
     }
 
     // Minimal footer
     const foot = el("div", "ws-foot");
-    foot.appendChild(el("span", undefined, "Drop files or folders anywhere to upload"));
+    foot.appendChild(el("span", undefined, "Drop files/folders · Right-click folder to set Pi root"));
     const chkLabel = el("label", "ws-chk");
     const chk = document.createElement("input");
     chk.type = "checkbox";
@@ -924,6 +1073,7 @@ export default function workspaceCard(initial: Card) {
       render();
     },
     dispose() {
+      document.removeEventListener("click", onDocClick);
       document.removeEventListener("dragenter", onDragEnter);
       document.removeEventListener("dragover", onDragOver);
       document.removeEventListener("dragleave", onDragLeave);
