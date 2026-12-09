@@ -10,6 +10,12 @@ you just built, the run's log that is sitting over there, the file you dragged
 into a browser. This package adds that half and nothing else:
 
 ```
+/ssh-workspace                      open the Remote Workspace tab in Pi Web:
+                                      • Remote Files browser (auto-follows /remote cd)
+                                      • Drag-and-drop files & folders straight to the remote host
+                                      • Preview, Pull to local, + Folder, @ Agent path notification
+                                      • Remote Terminal directly inside the /remote cd project folder
+/ssh-terminal                       open the Remote Terminal tab directly in the remote project folder
 /ssh-push data/train.csv            →  <remote workspace>/data/train.csv
 /ssh-pull runs/last.log             ←  <remote workspace>/runs/last.log
 /ssh-files data                     listing, and where it maps from
@@ -68,10 +74,27 @@ link — before any bytes are sent.
 ## Commands
 
 ```
+/ssh-workspace                                       Pi Web right-panel tab: remote Files (drag-and-drop) + Terminal
+/ssh-terminal                                        open directly on the Remote Terminal in the /remote cd folder
 /ssh-push notes.md data/ --to inbox --overwrite
 /ssh-pull runs/last.log
 /ssh-files data
 ```
+
+In Pi Web, `/ssh-workspace` and `/ssh-terminal` use Pi Web's official web card
+contract (ADR 0008, `placement: "panel"`), so they open as a long-lived
+right-panel tab alongside the chat with **zero modifications to Pi Web**:
+
+- **Remote Files**: shows the real remote directory of `/remote cd` (and
+  auto-syncs when you run `/remote cd` again). Drag files or folders directly
+  into the panel to upload them to the remote host (chunked over the web-card
+  bridge → `ssh` with `set -C` O_EXCL and symlink protection), preview text
+  files, pull files to the local workspace, create folders, or notify the agent
+  of the exact remote paths so `read`/`bash` see them immediately.
+- **Remote Terminal**: opens an interactive `ssh -tt` shell already `cd`'d into
+  your `/remote cd` project directory, with command history, `Ctrl+C`, and a
+  `cd workspace` button.
+- In the pi CLI, the same commands fall back to a TUI panel.
 
 Folder pushes share one SSH connection (`ControlMaster`) for all of their files,
 so a hundred small files cost one handshake.
@@ -120,7 +143,7 @@ rather than acting on a guess.
 
 ```bash
 npm install --include=dev
-npm test        # 28 cases: the remote commands, the mapping, both directions
+npm test        # 38 cases: transfer commands, mapping, both directions, workspace panel & terminal
 npm run typecheck
 node scripts/live-check.mjs <endpoint-key>   # against a real host you choose
 ```

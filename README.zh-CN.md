@@ -5,6 +5,12 @@
 `pi-ssh-remote` 会把 pi 的 `read` / `write` / `edit` / `bash` 路由到远端，这覆盖了 agent 在远端改的文本。覆盖不了的是另一半：本地的数据集、刚编译出来的二进制、跑完留在远端的日志、从浏览器里拖进来的文件。这个包只补这一半：
 
 ```
+/ssh-workspace                      在 Pi Web 右侧栏打开 Remote Workspace 标签页：
+                                      • 远端 Files 浏览（自动跟随 /remote cd）
+                                      • 浏览器直接拖拽文件/文件夹上传到远端服务器
+                                      • 文本预览、拉取到本地、新建目录、@ Agent 通知远端路径
+                                      • 远端 Terminal 直接落到 /remote cd 对应的项目目录
+/ssh-terminal                       直接打开远端项目的 SSH 终端标签页
 /ssh-push data/train.csv            →  <远端工作区>/data/train.csv
 /ssh-pull runs/last.log             ←  <远端工作区>/runs/last.log
 /ssh-files data                     列目录，并说明它对应本地哪里
@@ -52,10 +58,18 @@ maxFileBytes: 这一次调用的大小上限
 ## 命令
 
 ```
+/ssh-workspace                                       Pi Web 右侧栏标签页：远端 Files（支持拖拽上传）+ 远端 Terminal
+/ssh-terminal                                        直接打开远端 /remote cd 目录下的 SSH 终端
 /ssh-push notes.md data/ --to inbox --overwrite
 /ssh-pull runs/last.log
 /ssh-files data
 ```
+
+在 Pi Web 里，`/ssh-workspace` 和 `/ssh-terminal` 基于 Pi Web 官方的 web card 协议（ADR 0008，`placement: "panel"`），**无需修改 Pi Web 任何代码**即可在右侧栏打开常驻标签页（不阻塞对话、Stop 不会关掉它）：
+
+- **远端 Files**：展示当前 `/remote cd` 对应的远端目录（再次 `/remote cd` 自动同步）。直接把本地文件或文件夹拖进面板即可上传到远端（经 web card 分片传给扩展，再走 `ssh` + `set -C` 原子写入 + symlink 拒绝），支持文本预览、Pull 到本地、新建目录，以及上传后自动通知 agent 远端路径让 `read`/`bash` 立刻检测到。
+- **远端 Terminal**：直接用 `ssh -tt` 打开位于 `/remote cd` 项目目录里的交互式终端，支持命令历史、`Ctrl+C` 和 `cd workspace`。
+- 在 pi CLI 中同样的命令自动回退到 TUI 面板。
 
 传目录时所有文件共用一条 SSH 连接（`ControlMaster`），一百个小文件只有一次握手。
 
@@ -87,7 +101,7 @@ Pi Web 那边什么都不用改：会话里连上了 `pi-ssh-remote`，工具会
 
 ```bash
 npm install --include=dev
-npm test        # 28 个用例：远端命令、映射、两个方向
+npm test        # 38 个用例：远端命令、映射、两个方向、Workspace 面板与远端终端
 npm run typecheck
 node scripts/live-check.mjs <端点 key>   # 对你自己选的真机跑一遍
 ```

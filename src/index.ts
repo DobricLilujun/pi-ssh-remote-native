@@ -29,6 +29,12 @@ import { literalWord, splitShellWords } from "./shell-words.ts";
 import { readNativeConfig } from "./state.ts";
 import { collectPlan, transferTimeout } from "./plan.ts";
 import {
+  WorkspacePanelController,
+  WorkspaceTuiComponent,
+  type WorkspaceCardMessage,
+  type WorkspaceTab,
+} from "./workspace-panel.ts";
+import {
   DEFAULT_MAX_FILE_BYTES,
   decideRemoteWorkspace,
   localFileForRemote,
@@ -97,6 +103,50 @@ function isAborted(signal: AbortSignal | undefined): boolean {
 }
 
 export default function (pi: ExtensionAPI) {
+  let activePanel: { controller: WorkspacePanelController; setCtx: (ctx: ExtensionContext) => void } | null = null;
+
+  async function openWorkspacePanel(initialTab: WorkspaceTab, ctx: ExtensionContext): Promise<void> {
+    if (ctx.mode !== "tui") {
+      ctx.ui.notify("SSH Workspace panel needs an interactive session (pi CLI or Pi Web).", "warning");
+      return;
+    }
+    if (activePanel) {
+      activePanel.setCtx(ctx);
+      activePanel.controller.selectTab(initialTab);
+      activePanel.controller.syncFromSession(true);
+      ctx.ui.notify(`SSH Workspace panel is already open (${initialTab}).`, "info");
+      return;
+    }
+    let currentCtx = ctx;
+    let controller: WorkspacePanelController | null = null;
+    await ctx.ui.custom<void>((tui, theme, _keybindings, done) => {
+      const panel = new WorkspacePanelController(
+        pi,
+        () => currentCtx,
+        () => tui.requestRender(),
+        initialTab,
+      );
+      controller = panel;
+      activePanel = {
+        controller: panel,
+        setCtx: (nextCtx) => {
+          currentCtx = nextCtx;
+        },
+      };
+      // Pi Web (ADR 0008): draw this command as a long-lived right-panel tab
+      // with remote file drag-and-drop upload, preview, and SSH terminal.
+      pi.events.emit("pi-web/v1/claim-ui", {
+        entry: "./web/workspace.ts",
+        placement: "panel",
+        props: () => panel.state(),
+        onMessage: (message: WorkspaceCardMessage) => panel.handleMessage(message),
+      });
+      return new WorkspaceTuiComponent(panel, theme, () => done());
+    });
+    if (controller) (controller as WorkspacePanelController).dispose();
+    activePanel = null;
+  }
+
   pi.registerTool({
     name: "remote_files",
     label: "Remote Files",
@@ -194,9 +244,22 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  // Commands: the same transfers without the model deciding anything. Upstream
-  // asked for exactly this shape (`/ssh-push <local path>`) so the CLI and Pi
-  // Web behave alike, and a person can move a file mid-task in one line.
+  // Commands: the same transfers without the model deciding anything, plus the
+  // long-lived SSH Workspace panel (remote Files + drag-and-drop + Terminal).
+  pi.registerCommand("ssh-workspace", {
+    description: "Open the SSH Workspace panel (remote Files with drag-and-drop upload + remote Terminal in /remote cd dir)",
+    handler: async (_args, ctx) => {
+      await openWorkspacePanel("files", ctx);
+    },
+  });
+
+  pi.registerCommand("ssh-terminal", {
+    description: "Open an interactive SSH Terminal directly in the session's /remote cd project directory",
+    handler: async (_args, ctx) => {
+      await openWorkspacePanel("terminal", ctx);
+    },
+  });
+
   pi.registerCommand("ssh-push", {
     description: "Send local files or folders to the SSH workspace this session works in",
     handler: async (args, ctx) => {
@@ -323,12 +386,36 @@ export default function (pi: ExtensionAPI) {
     );
   }
 
-  // A reminder, once, that a session working elsewhere has these commands. The
-  // record says where the session works; the commands are the missing half.
+  // Keep any open SSH Workspace panel synced with `/remote` and `/remote cd`,
+  // and remind once on session start when working on a remote machine.
   pi.on("session_start", (_event, ctx) => {
+    if (activePanel) {
+      activePanel.setCtx(ctx);
+      activePanel.controller.syncFromSession(true);
+    }
     const workspace = readSessionSshWorkspace(ctx.sessionManager.getBranch() as never);
     if (!workspace) return;
-    ctx.ui.notify(`This session works on ${workspace.endpoint}:${workspace.cwd} — /ssh-push, /ssh-pull and /ssh-files move files between here and there.`, "info");
+    ctx.ui.notify(
+      `This session works on ${workspace.endpoint}:${workspace.cwd} — /ssh-workspace (remote Files + drag-and-drop + Terminal), /ssh-terminal, /ssh-push, /ssh-pull.`,
+      "info",
+    );
+  });
+
+  pi.on("turn_end", (_event, ctx) => {
+    if (!activePanel) return;
+    activePanel.setCtx(ctx);
+    activePanel.controller.syncFromSession(false);
+  });
+
+  pi.on("agent_settled", (_event, ctx) => {
+    if (!activePanel) return;
+    activePanel.setCtx(ctx);
+    activePanel.controller.syncFromSession(false);
+  });
+
+  pi.on("session_shutdown", () => {
+    activePanel?.controller.dispose();
+    activePanel = null;
   });
 }
 

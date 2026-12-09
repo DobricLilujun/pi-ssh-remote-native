@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0
+
+- `/ssh-workspace` and `/ssh-terminal` — long-lived Pi Web right-panel tab
+  (ADR 0008, `placement: "panel"`, zero Pi Web changes) with a remote Files
+  browser (auto-follows `/remote cd`, browser drag-and-drop file & folder upload
+  directly to the remote host, preview, pull to local, mkdir, agent notification)
+  and an interactive remote SSH Terminal rooted in the `/remote cd` project
+  directory, plus a TUI fallback in the pi CLI.
+
 ## 0.1.0
 
 First release, as a companion to [pi-ssh-remote](https://www.npmjs.com/package/pi-ssh-remote).

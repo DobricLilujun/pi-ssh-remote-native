@@ -538,10 +538,11 @@ export function runOverSsh(target: SshTarget, remoteCommand: string, options: Ss
       });
       child.stdout?.pipe(counter).pipe(fileSink);
     }
+    const stdoutLimit = options.maxStdoutBytes ?? MAX_SSH_ERROR_BYTES;
     child.stdout?.on("data", (chunk: Buffer) => {
       if (fileSink) return;
       const total = out.reduce((sum, part) => sum + part.length, 0);
-      if (total < MAX_SSH_ERROR_BYTES) out.push(chunk.subarray(0, MAX_SSH_ERROR_BYTES - total));
+      if (total < stdoutLimit) out.push(chunk.subarray(0, stdoutLimit - total));
     });
     child.stderr?.on("data", (chunk: Buffer) => {
       const total = chunks.reduce((sum, part) => sum + part.length, 0);
@@ -821,4 +822,97 @@ export function remotePathInside(remotePath: string, remoteCwd: string): string 
     : given;
   if (relative === null || relative.split("/").some((segment) => segment === "." || segment === "..")) return null;
   return relative;
+}
+
+/** One entry of a remote directory, for the workspace browser. */
+export interface RemoteDirEntry {
+  name: string;
+  type: "f" | "d" | "l" | "o";
+  size: number;
+  mtime: number;
+}
+
+/**
+ * Lists one remote folder in a machine-readable format (JSON via python3 when
+ * available, else tab-separated POSIX sh). Never follows symlinks and never
+ * reads file contents.
+ */
+export function remoteStructuredListCommand(remoteDirectory: string, maxEntries = 300): string {
+  const dir = quoteShellWord(stripTrailingSep(remoteDirectory));
+  const py = [
+    "import os,sys,json",
+    "d=sys.argv[1]; lim=int(sys.argv[2]); items=[]",
+    "entries=sorted(os.scandir(d), key=lambda e:(not e.is_dir(follow_symlinks=False), e.name.lower()))",
+    "total=len(entries)",
+    "for e in entries[:lim]:",
+    " try:",
+    "  st=e.stat(follow_symlinks=False)",
+    "  t='l' if e.is_symlink() else ('d' if e.is_dir(follow_symlinks=False) else ('f' if e.is_file(follow_symlinks=False) else 'o'))",
+    "  items.append([e.name, t, st.st_size if t=='f' else 0, int(st.st_mtime)])",
+    " except OSError: pass",
+    "print(json.dumps({'entries':items,'total':total}))",
+  ].join("\n");
+  return [
+    `set -u; d=${dir}; if [ ! -d "$d" ]; then exit ${SSH_NOT_FOLDER_EXIT}; fi`,
+    `if command -v python3 >/dev/null 2>&1; then python3 -c ${quoteShellWord(py)} "$d" ${maxEntries}`,
+    `else for f in "$d"/* "$d"/.*; do b="\${f##*/}"; [ "$b" = "." ] || [ "$b" = ".." ] && continue; [ -e "$f" ] || [ -L "$f" ] || continue; if [ -L "$f" ]; then t=l; elif [ -d "$f" ]; then t=d; elif [ -f "$f" ]; then t=f; else t=o; fi; printf '%s\\t%s\\n' "$t" "$b"; done; fi`,
+  ].join("; ");
+}
+
+/** Parses stdout from `remoteStructuredListCommand()`. */
+export function parseStructuredList(output: string, maxEntries = 300): { entries: RemoteDirEntry[]; total: number } {
+  const trimmed = output.trim();
+  if (!trimmed) return { entries: [], total: 0 };
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as { entries?: unknown[]; total?: number };
+      const rows = Array.isArray(parsed.entries) ? parsed.entries : [];
+      const entries: RemoteDirEntry[] = [];
+      for (const row of rows) {
+        if (!Array.isArray(row) || typeof row[0] !== "string") continue;
+        const type = row[1] === "f" || row[1] === "d" || row[1] === "l" ? row[1] : "o";
+        entries.push({
+          name: row[0],
+          type,
+          size: typeof row[2] === "number" ? row[2] : 0,
+          mtime: typeof row[3] === "number" ? row[3] : 0,
+        });
+      }
+      return { entries, total: typeof parsed.total === "number" ? parsed.total : entries.length };
+    } catch {
+      // Fall through to TSV parser.
+    }
+  }
+  const entries: RemoteDirEntry[] = [];
+  for (const line of trimmed.split("\n")) {
+    const tab = line.indexOf("\t");
+    if (tab !== 1) continue;
+    const t = line[0];
+    const type = t === "f" || t === "d" || t === "l" ? t : "o";
+    const name = line.slice(2);
+    if (name) entries.push({ name, type, size: 0, mtime: 0 });
+  }
+  entries.sort((a, b) => (a.type === "d" ? 0 : 1) - (b.type === "d" ? 0 : 1) || a.name.localeCompare(b.name));
+  return { entries: entries.slice(0, maxEntries), total: entries.length };
+}
+
+/** Reads at most `maxBytes` of a plain remote file, refusing links and folders. */
+export function remotePreviewCommand(remotePath: string, maxBytes = 16 * 1024): string | null {
+  const segments = remotePath.split("/").filter((segment) => segment !== "");
+  if (segments.length === 0 || segments.some((segment) => segment === "." || segment === "..")) return null;
+  const word = quoteShellWord(remotePath.replace(/\/+$/, ""));
+  return `set -u; if [ -L ${word} ]; then exit ${SSH_SYMLINK_EXIT}; fi; if [ -d ${word} ]; then exit ${SSH_NOT_FOLDER_EXIT}; fi; if [ -e ${word} ]; then head -c ${Math.max(1, Math.floor(maxBytes))} -- ${word}; else exit ${SSH_MISSING_EXIT}; fi`;
+}
+
+/** Creates a folder inside `remoteDirectory`, walking segment-by-segment and refusing symlinks. */
+export function remoteMkdirCommand(remoteDirectory: string, relativeFolder: string): string | null {
+  const segments = relativeFolder.split("/").filter((segment) => segment !== "");
+  if (segments.length === 0 || segments.some((segment) => segment === "." || segment === "..")) return null;
+  return `set -u; ${remoteWalkCommand(remoteDirectory, segments)}`;
+}
+
+/** Command that starts an interactive login shell inside `remoteDirectory`. */
+export function remoteShellCommand(remoteDirectory: string): string {
+  const dir = quoteShellWord(stripTrailingSep(remoteDirectory));
+  return `cd ${dir} 2>/dev/null || true; exec "\${SHELL:-/bin/sh}"`;
 }

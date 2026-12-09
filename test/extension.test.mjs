@@ -41,10 +41,13 @@ const connected = {
   data: { version: 1, connected: true, command: "ssh a@b", cwd: "/srv/work", routeRemoteTools: true },
 };
 
-test("the package registers one tool and three commands, named as documented", async () => {
+test("the package registers one tool and five commands, named as documented", async () => {
   const { tools, commands } = await load();
   assert.deepEqual(tools.map((tool) => tool.name), ["remote_files"]);
-  assert.deepEqual(commands.map((command) => command.name), ["ssh-push", "ssh-pull", "ssh-files"]);
+  assert.deepEqual(
+    commands.map((command) => command.name),
+    ["ssh-workspace", "ssh-terminal", "ssh-push", "ssh-pull", "ssh-files"],
+  );
   assert.ok(commands.every((command) => typeof command.definition.description === "string" && command.definition.description.length > 0));
 });
 
@@ -69,7 +72,7 @@ test("a session that works elsewhere is told about the commands, once, and a loc
   handlers.session_start({}, sessionContext([connected], notices));
   assert.equal(notices.length, 1);
   assert.match(notices[0][1], /a@b:\/srv\/work/, "it says where the session works");
-  assert.match(notices[0][1], /\/ssh-push/, "and what to use for it");
+  assert.match(notices[0][1], /\/ssh-workspace/, "and what to use for it");
 
   // A session that has disconnected is a local workspace: nothing to say.
   const off = { ...connected, data: { version: 1, connected: false } };
