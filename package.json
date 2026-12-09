@@ -1,7 +1,7 @@
 {
   "name": "pi-ssh-remote-native",
-  "version": "0.2.2",
-  "description": "Whole-file transfer between the machine pi runs on and the SSH workspace pi-ssh-remote connects to: /ssh-push, /ssh-pull, /ssh-files and a remote_files tool. System ssh, no ssh2. Works in the pi CLI and in Pi Web.",
+  "version": "0.2.3",
+  "description": "Remote SSH workspace for pi-ssh-remote in Pi & Pi Web: full server file explorer, right-click /remote cd, 2-hop browser drag-and-drop upload, remote SSH terminal, /ssh-push, /ssh-pull, and remote_files tool. System ssh only.",
   "type": "module",
   "license": "MIT",
   "author": "Lujun LI",
@@ -18,7 +18,6 @@
     "src",
     "web",
     "README.md",
-    "README.zh-CN.md",
     "CHANGELOG.md",
     "LICENSE"
   ],

@@ -1,153 +1,135 @@
 # pi-ssh-remote-native
 
-Whole-file transfer between the machine pi runs on and the SSH workspace
-[`pi-ssh-remote`](https://www.npmjs.com/package/pi-ssh-remote) connected to.
+**Remote Files Explorer, Browser Drag-and-Drop Upload, and SSH Terminal for [`pi-ssh-remote`](https://www.npmjs.com/package/pi-ssh-remote) in Pi & Pi Web** — zero changes to Pi Web core, zero extra native dependencies (`ssh` binary only).
 
-`pi-ssh-remote` routes pi's `read` / `write` / `edit` / `bash` tools to a remote
-host, which covers the text an agent edits there. What it cannot carry is the
-other half of working on a remote machine: the dataset you have here, the binary
-you just built, the run's log that is sitting over there, the file you dragged
-into a browser. This package adds that half and nothing else:
+---
 
-```
-/ssh-workspace                      open the Remote Workspace tab in Pi Web:
-                                      • Remote Files browser (auto-follows /remote cd)
-                                      • Drag-and-drop files & folders straight to the remote host
-                                      • Preview, Pull to local, + Folder, @ Agent path notification
-                                      • Remote Terminal directly inside the /remote cd project folder
-/ssh-terminal                       open the Remote Terminal tab directly in the remote project folder
-/ssh-push data/train.csv            →  <remote workspace>/data/train.csv
-/ssh-pull runs/last.log             ←  <remote workspace>/runs/last.log
-/ssh-files data                     listing, and where it maps from
-remote_files                        the same, as a tool the model can call
-```
+## What Pain Points Does This Solve?
 
-It reads the record `pi-ssh-remote` already writes into the session
-(`pi-ssh-remote-state`), so a transfer always goes to the endpoint and folder
-that session is actually working in. It changes nothing in pi, in Pi Web, or in
-`pi-ssh-remote` itself, and it is installed next to it as an ordinary pi package.
+`pi-ssh-remote` routes Pi's `read` / `write` / `edit` / `bash` tools to an SSH server, which works great for editing code. In daily work — especially when accessing **Pi Web from a browser on another PC** (`Browser PC → Pi Web Server → SSH Host`) — several major gaps remain:
 
-## Install
+| Pain Point without this package | Solved by `pi-ssh-remote-native` |
+|---|---|
+| **Dragging files into Pi Web uploads to the Pi Web host**, not the SSH server you connected with `/remote` | **True 2-hop Browser → Pi Web → SSH drag-and-drop**: drop files or folders anywhere (or straight onto a specific folder row) with live 2-stage progress bar |
+| **No visual way to browse the SSH server** or switch `/remote cd` directories | **Full SSH server explorer** from `/` with breadcrumbs, `cwd` jump, and **right-click any folder → Set as Pi root (`/remote cd`)** |
+| **Built-in Pi Web terminal always opens locally** on the Pi Web server | **Remote SSH Terminal** opens directly in your `/remote cd` project folder and automatically `cd`s when `/remote cd` changes |
+| **Hard to preview remote files** or pull datasets/logs/binaries back and forth | **Line-numbered code & image inline preview**, **1-click pull for Pi Web native File Viewer**, plus `/ssh-push`, `/ssh-pull`, `/ssh-files`, and the `remote_files` model tool |
+| **Silent wrong-machine writes** when SSH disconnects or paths don't match | **Refuses instead of falling back locally**; uses only the session's recorded endpoint, `O_EXCL` conflict checks, and symlink traversal protection |
+
+---
+
+## Quick Start (3 Steps)
+
+### 1. Install alongside `pi-ssh-remote`
 
 ```bash
 pi install npm:pi-ssh-remote
 pi install npm:pi-ssh-remote-native
 ```
 
-`pi-ssh-remote` is required: it holds the connection, the endpoint list and the
-remote folder. This package adds file transfer to it, so install it **alongside**
-the original — it is a companion, not a replacement, and it is built on that
-extension's state format (version 1) and its saved endpoints file
-(`~/.pi/agent/ssh-remote-config.json`).
+*(In Pi Web, run `/reload` after installing. Requires OpenSSH `ssh` with key or `ssh-agent` authentication; `~/.ssh/config` and `ProxyJump` work automatically.)*
 
-Requirements: an OpenSSH `ssh` client, and key or agent authentication
-(`BatchMode=yes` is always passed, so a password prompt is a failure with a
-message rather than a hang). `~/.ssh/config` applies, so `ProxyJump`, proxies and
-agent-held keys keep working as they already do. No `ssh2`, no SFTP server.
+### 2. Connect to your SSH server as usual
 
-## What a transfer does
-
-| | |
-|---|---|
-| **Where** | Only the endpoint recorded for this session, and only paths inside the recorded workspace. A path that cannot be placed inside that mapping is refused with a reason, never guessed at, and never written to the other side instead. `--to <folder>` is the only way to aim elsewhere. |
-| **Conflicts** | Same rules as a local write: `error` (default) refuses a path that exists, `skip` leaves it alone, `overwrite` replaces a plain file and never a folder or a link. The decision is made by the open itself (`set -C`, i.e. `O_EXCL`), so a race cannot slip a file in between a check and a write. |
-| **Links** | Refused, never followed, on both sides. A path whose folders pass through a link inside the workspace is rejected rather than written through it. |
-| **A pull** | Bytes land in a sibling `.part` file and are renamed into place only once the whole transfer finished; a half-finished download never replaces an existing file. |
-| **Limits** | 200 MB per file and 2000 files per folder by default, both configurable. A folder walk leaves links out and says so. |
-| **Failure** | A refused or unreachable endpoint is reported as such. Nothing falls back to writing on the wrong machine: a file the session cannot see is the failure this package exists to avoid. |
-
-## Tool
-
-`remote_files` — for the model, when a task needs a file moved:
-
-```
-action:  push | pull | check | ls
-paths:   local files or folders (push), remote paths (pull, check), one folder (ls)
-to:      destination folder, relative to the mapped workspace
-strategy: error | overwrite | skip
-maxFileBytes: for one call
+```text
+/remote ssh user@your-server
+/remote cd /path/to/your/project
 ```
 
-`check` asks the far machine what is already at those paths — file, folder or
-link — before any bytes are sent.
+### 3. Open the SSH Workspace panel
 
-## Commands
-
-```
-/ssh-workspace                                       Pi Web right-panel tab: remote Files (drag-and-drop) + Terminal
-/ssh-terminal                                        open directly on the Remote Terminal in the /remote cd folder
-/ssh-push notes.md data/ --to inbox --overwrite
-/ssh-pull runs/last.log
-/ssh-files data
+```text
+/ssh-workspace      # Opens Remote Files + Remote Terminal in Pi Web right panel
+/ssh-terminal       # Opens directly on the Remote Terminal tab
 ```
 
-In Pi Web, `/ssh-workspace` and `/ssh-terminal` use Pi Web's official web card
-contract (ADR 0008, `placement: "panel"`), so they open as a long-lived
-right-panel tab alongside the chat with **zero modifications to Pi Web**:
+---
 
-- **Remote Files**: shows the real remote directory of `/remote cd` (and
-  auto-syncs when you run `/remote cd` again). Drag files or folders directly
-  into the panel to upload them to the remote host (chunked over the web-card
-  bridge → `ssh` with `set -C` O_EXCL and symlink protection), preview text
-  files, pull files to the local workspace, create folders, or notify the agent
-  of the exact remote paths so `read`/`bash` see them immediately.
-- **Remote Terminal**: opens an interactive `ssh -tt` shell already `cd`'d into
-  your `/remote cd` project directory, with command history, `Ctrl+C`, and a
-  `cd workspace` button.
-- In the pi CLI, the same commands fall back to a TUI panel.
+## How to Use
 
-Folder pushes share one SSH connection (`ControlMaster`) for all of their files,
-so a hundred small files cost one handshake.
+### Browse the Entire SSH Server & Right-Click `/remote cd`
 
-## This package's own settings
+- Click folders or breadcrumbs (all the way up to **`/`**) to explore the whole remote machine.
+- **Right-click any folder** to:
+  - **Set as Pi root (`/remote cd`)** — switches `pi-ssh-remote`'s working directory immediately so the agent's tools (`read`, `write`, `edit`, `bash`) and terminal follow.
+  - **Open in Terminal (`cd`)** — jumps straight to that folder in the Remote Terminal tab.
+  - **Send path to agent** — drops the remote path into conversation context.
+- When browsing outside the current workspace root, quick **`Set root`** and **`cwd`** pills appear in the top bar.
 
-`~/.pi/agent/ssh-remote-native.json` — separate from `pi-ssh-remote`'s file, so
-an update of that extension cannot read or move them:
+### Drag-and-Drop Upload (Works from Any Remote Browser)
+
+Even when your browser is on a laptop, Pi Web runs on a jump box, and your code lives on a GPU cluster:
+
+```text
+Your Browser PC  ──(chunked)──▶  Pi Web Server  ──(ssh stdin)──▶  SSH Server
+```
+
+- **Drop on the panel** to upload into the currently open remote folder.
+- **Drop directly onto a folder row** (dashed highlight on hover) to upload straight into that subfolder.
+- **Two-stage progress bar** shows Hop 1 (Browser → Pi Web percentage & bytes) and Hop 2 (Pi Web → SSH transfer), with **Cancel** and conflict mode (**Fail / Skip / Overwrite**).
+- Optionally notifies the agent automatically with the uploaded remote paths (`@ Agent`).
+
+### File Preview & Pi Web Native Preview Bridge
+
+- **Click any file** for instant inline preview (line-numbered text/code up to 24 KB, inline image rendering for small images, **Expand** full-panel toggle, **Copy**, and **Ask agent**).
+- Need full Markdown rendering, syntax highlighting, PDF, CSV tables, or large images? Click **`Pi Web Preview`** (or right-click a file → **Pull for Pi Web Files preview**) to pull it to the session's local folder so Pi Web's native File Viewer opens it cleanly.
+
+### Remote SSH Terminal
+
+- Switch to the **Terminal** tab (or run `/ssh-terminal`).
+- Spawns an interactive `ssh -tt` shell directly in your `/remote cd` directory — no `ssh2` or `node-pty` required.
+- Automatically runs `cd` when you change directory via `/remote cd` or right-click **Set as Pi root**.
+- Includes command history (`↑` / `↓`), **Ctrl+C**, **`cd` to workspace**, **Clear**, and **Restart**.
+
+### CLI Commands & Model Tool
+
+Works identically in Pi CLI and Pi Web:
+
+```text
+/ssh-push data/train.csv                  # Upload local file/folder → <remote workspace>/data/train.csv
+/ssh-push build/app --to bin --overwrite  # Upload to a specific remote subfolder
+/ssh-pull runs/metrics.json               # Download remote file/folder → local session folder
+/ssh-files data                           # List remote folder and show local ↔ remote mapping
+```
+
+The agent can also call the **`remote_files`** tool directly:
+- `action`: `"push" | "pull" | "check" | "ls"`
+- `paths`: relative paths inside the mapped workspace
+- `to`: optional destination folder
+- `strategy`: `"error"` (default) | `"skip"` | `"overwrite"`
+- `maxFileBytes`: optional per-call size cap
+
+---
+
+## Safety & Design Principles
+
+- **Companion, not a fork**: Zero modifications to Pi, Pi Web, or `pi-ssh-remote`. Uses Pi Web's official ADR 0008 web card API (`placement: "panel"`).
+- **Recorded endpoints only**: Never accepts arbitrary hosts from prompts or UI; only talks to the endpoint recorded by `pi-ssh-remote` in the current session and `~/.pi/agent/ssh-remote-config.json`.
+- **No silent local fallback**: If the SSH host is unreachable or a path is invalid, the operation fails clearly instead of quietly writing to the local disk.
+- **Race-safe & symlink-safe**: Uses atomic `set -C` (`O_EXCL`) creates on the remote side, walks path segments step-by-step to refuse symlinks, and downloads to sibling `.part` files before atomic rename.
+- **No password hangs**: Always passes `BatchMode=yes` and reuses your system `ssh` + `ControlMaster` + `~/.ssh/config`.
+
+---
+
+## Configuration (Optional)
+
+Create `~/.pi/agent/ssh-remote-native.json` to override defaults:
 
 ```json
 {
   "maxFileBytes": 209715200,
-  "maxFiles": 2000,
-  "exclude": ["^node_modules/", "\\.git/"]
+  "maxDirFiles": 2000
 }
 ```
 
-A broken file is reported rather than ignored with a limit silently dropped.
+---
 
-## Why it is a separate package
+## Known Limitation
 
-Pi Web's maintainators closed a pull request that put this behaviour in the web
-app ([agegr/pi-web#1971](https://github.com/agegr/pi-web/pull/1971), with the
-matching issue #1970): Pi Web reads only what pi itself expresses, does not add
-behaviour for a particular extension's private state, and stays a light wrapper.
-Their own closing note pointed here — *"The natural home for this is the
-extension: pi-ssh-remote already knows the endpoint and the mapping, so a command
-there (for example `/ssh-push <local path>`) would work in the CLI and in Pi Web
-alike."* That is what this is. The transfer code underneath is the code from that
-pull request, with the review round's fixes kept: the `O_EXCL` open, the
-step-by-step walk that refuses a link, the size limits, and a refusal instead of
-a silent local write.
+- **Panel position in Pi Web**: Pi Web's extension web-card specification currently provides right-panel (`"panel"`) and floating (`"float"`) slots, not a left-sidebar slot. You can collapse Pi Web's built-in left `Files` section and keep **SSH Workspace** open on the right.
 
-In Pi Web nothing needs to change: the tool and the commands appear in a session
-that has `pi-ssh-remote` connected, because Pi Web renders whatever pi loaded.
+---
 
-## Relationship to pi-ssh-remote
+## License
 
-Built on and for [`pi-ssh-remote`](https://www.npmjs.com/package/pi-ssh-remote)
-by Yutong Bian (MIT). It reads that extension's session record and saved
-endpoints, and registers nothing that replaces its tools. If the state format
-changes to a version this package does not know, transfers stop with a message
-rather than acting on a guess.
-
-## Development
-
-```bash
-npm install --include=dev
-npm test        # 38 cases: transfer commands, mapping, both directions, workspace panel & terminal
-npm run typecheck
-node scripts/live-check.mjs <endpoint-key>   # against a real host you choose
-```
-
-## Licence
-
-MIT.
+MIT

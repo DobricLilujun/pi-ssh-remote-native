@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.3
+
+- Rewrite `README.md` with clear pain-point comparison, 3-step quick start, full
+  usage guide (server browsing, right-click `/remote cd`, 2-hop browser
+  drag-and-drop, preview bridge, remote terminal, CLI/tool), and safety
+  overview; English-only documentation.
+
 ## 0.2.2
 
 - Full SSH server filesystem exploration: navigate all the way from `/` with
